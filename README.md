@@ -275,6 +275,11 @@ and Linux 5.2 or newer (FUSE protocol 7.31).
     scripts/bench-remote.sh user@host DIR cache|nocache|sshfs
                                 # timings over a real link, in a new folder
                                 # inside DIR on the server (removed after)
+    scripts/soak.py [--seed N]  # random operations on the mount and on a
+                                # local reference folder, which must agree;
+                                # with dropped replies (--drop N), the server
+                                # frozen, remounts, kill -9, and changes made
+                                # on the server. A seed replays a failure.
 
 Test-only environment variables: `MOSHFS_TEST_DROP_REPLY_EVERY=N` (server:
 drop every Nth reply to a state-changing request), `MOSHFS_TEST_LATENCY_MS`
@@ -311,8 +316,10 @@ client; default one day).
 
 - Offline, changes in a directory the cache has never listed wait for the
   connection (the cache can't tell whether a name is taken there).
-- Hard links: the cache keeps a separate copy per name, so a write through
-  one name shows under the other only after the upload.
+- Hard links: each name is a separate file to the kernel and the cache, so
+  a write through one name (its content, size, and the link count) shows
+  under the other only after the upload. `scripts/soak.py` finds this at
+  once; run it with `--no-links` to look for anything else.
 - Writing to a large file you haven't read downloads it first (see above).
   Files over `--max-cached-file` aren't cached at all, so writes to them
   wait for the server.

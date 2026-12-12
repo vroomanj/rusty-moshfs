@@ -173,6 +173,12 @@ pub struct Cached {
     last_statfs: Mutex<Option<Response>>,
     /// Recent cache misses per directory, and when it was last prefetched.
     misses: Mutex<HashMap<Vec<u8>, (u32, Instant, Option<Instant>)>>,
+    /// Directories whose listing may be out of date (the directory changed
+    /// on the server, perhaps not only by our own changes): read again
+    /// before trusting it, but still used while the server can't be
+    /// reached. (In memory only: after a remount the listing's age has the
+    /// same effect.)
+    stale_listings: Mutex<foldhash::HashSet<Vec<u8>>>,
     /// Until when the server counts as not answering.
     unresponsive_until: Mutex<Option<Instant>>,
 }
@@ -204,6 +210,7 @@ impl Cached {
             fetching: Mutex::new(HashMap::new()),
             last_statfs: Mutex::new(None),
             misses: Mutex::new(HashMap::new()),
+            stale_listings: Mutex::new(foldhash::HashSet::default()),
             unresponsive_until: Mutex::new(None),
         })
     }
@@ -228,14 +235,23 @@ impl Cached {
                 result
             }
             Err(_) => {
+                if std::env::var_os("MOSHFS_TEST_TRACE").is_some() {
+                    say!("moshfs: [trace] {:.3} no answer within {REVALIDATE_TIMEOUT:?}: using the cache for {UNRESPONSIVE_FOR:?}", now_ms() as f64 / 1000.0);
+                }
                 *self.unresponsive_until.lock().unwrap() = Some(Instant::now() + UNRESPONSIVE_FOR);
                 Err(TIMED_OUT)
             }
         }
     }
 
+    /// Whether `dir`'s cached listing must be read again before it's trusted.
+    fn listing_stale(&self, dir: &[u8]) -> bool {
+        let stale = self.stale_listings.lock().unwrap();
+        !stale.is_empty() && stale.contains(dir)
+    }
+
     /// Whether a cached node can be used without asking the server.
-    fn usable(&self, path: &[u8], node: &Node) -> bool {
+    pub fn usable(&self, path: &[u8], node: &Node) -> bool {
         node.dirty
             || self.up.is_pending(path)
             || now_ms() - node.fetched_at < self.attr_ttl.as_millis() as i64
@@ -267,10 +283,14 @@ impl Cached {
                 Some(mut node) => {
                     if !node.version.is_some_and(|v| v.same_content(&attr.version())) {
                         node.object = None; // the content changed: refetch on open
-                        // A directory changed: read its entries again. Even
-                        // if we just made changes in it ourselves, someone
-                        // else may have too, and there's no telling which.
-                        node.listing = false;
+                        // A directory changed: read its entries again before
+                        // trusting them. Even if we just made changes in it
+                        // ourselves, someone else may have too, and there's
+                        // no telling which. (Kept meanwhile, for when the
+                        // server can't be reached.)
+                        if node.listing {
+                            self.stale_listings.lock().unwrap().insert(path.to_vec());
+                        }
                     }
                     node.version = Some(attr.version());
                     node.attr = attr;
@@ -353,7 +373,9 @@ impl Cached {
         }
         // A complete, usable listing of the parent settles "doesn't exist".
         let parent_says_absent = cached.is_none()
-            && parent_of(path).and_then(|p| self.cache.get(&p).map(|n| (p, n))).is_some_and(|(p, n)| n.listing && self.usable(&p, &n));
+            && parent_of(path)
+                .and_then(|p| self.cache.get(&p).map(|n| (p, n)))
+                .is_some_and(|(p, n)| n.listing && self.usable(&p, &n) && !self.listing_stale(&p));
         if parent_says_absent {
             return Err(libc::ENOENT);
         }
@@ -389,7 +411,7 @@ impl Cached {
     /// entries are not, and one listing refreshes all of them at once.
     async fn list_for(&self, path: &[u8], stale_child: Option<&[u8]>) -> Result<(), i32> {
         let up_to_date = |d: &Node| match stale_child {
-            None => d.listing && self.usable(path, d),
+            None => d.listing && self.usable(path, d) && !self.listing_stale(path),
             Some(child) => self.cache.get(child).is_some_and(|c| self.usable(child, &c)),
         };
         let dir = self.cache.get(path);
@@ -433,6 +455,7 @@ impl Cached {
                     d.listing = true;
                     d.fetched_at = now_ms();
                 });
+                self.stale_listings.lock().unwrap().remove(path);
                 Ok(())
             }
             Ok(_) => Err(libc::EIO),
@@ -1501,9 +1524,13 @@ impl Cached {
             _ => {}
         }
         // Expect the destination as we know it: free, or a known version.
+        // Not for a directory: its version changes with every entry added
+        // or removed (our own changes too), and the rename can't destroy
+        // anything anyway: it fails if the directory isn't empty.
         let to_guard = match (&target, exchange) {
             (_, true) => Guard::Any,
             (None, false) => Guard::Absent,
+            (Some(t), false) if t.attr.kind == Kind::Dir => Guard::Any,
             (Some(t), false) => t.version.map_or(Guard::Any, Guard::Version),
         };
         if let Some(t) = target.as_ref().filter(|_| !exchange) {

@@ -80,6 +80,10 @@ pub struct Uploader {
     /// may not have anything below these yet, or has it elsewhere. (A queued
     /// chmod of a directory says nothing about its entries.)
     pending_names: Mutex<HashMap<Vec<u8>, usize>>,
+    /// Unfinished queued changes per item (nid), with counts. A change that
+    /// finishes while newer ones to its item are still queued must not put
+    /// the server's (older) attributes over the newer local ones.
+    pending_nodes: Mutex<HashMap<u64, usize>>,
     /// Every change with an id up to this one is finished.
     finished: watch::Sender<u64>,
     last_enqueued: AtomicU64,
@@ -131,7 +135,11 @@ impl Uploader {
         let queued = cache.ops_after(0, usize::MAX);
         let mut pending = HashMap::new();
         let mut pending_names = HashMap::new();
+        let mut pending_nodes: HashMap<u64, usize> = HashMap::new();
         for (_, op) in &queued {
+            if op_node(op) != 0 {
+                *pending_nodes.entry(op_node(op)).or_insert(0) += 1;
+            }
             for p in op.path_slices() {
                 count_in(&mut pending, p);
             }
@@ -152,6 +160,7 @@ impl Uploader {
             waiters: Mutex::new(HashMap::new()),
             pending: Mutex::new(pending),
             pending_names: Mutex::new(pending_names),
+            pending_nodes: Mutex::new(pending_nodes),
             finished: watch::channel(finished_upto).0,
             last_enqueued: AtomicU64::new(last),
             replay_upto: last,
@@ -265,6 +274,9 @@ impl Uploader {
             count_in(&mut names, p);
         }
         drop(names);
+        if op_node(&op) != 0 {
+            *self.pending_nodes.lock().unwrap().entry(op_node(&op)).or_insert(0) += 1;
+        }
         // Still holding `pending`, so changes arrive here in queue order.
         let mut unloaded = self.unloaded.lock().unwrap();
         // (The dispatcher may have read it from the cache already.)
@@ -534,7 +546,9 @@ impl Uploader {
                     Request::Rename { from, to, to_guard, .. } => {
                         *from = rw(from);
                         *to = rw(to);
-                        if *to_guard != Guard::Absent {
+                        // (Only a version check is brought up to date: no
+                        // check, for a directory, stays none.)
+                        if matches!(to_guard, Guard::Version(_)) {
                             if let Some(v) = self.version_of(*other) {
                                 *to_guard = Guard::Version(v);
                             }
@@ -801,11 +815,30 @@ impl Uploader {
             let mut waiters = self.waiters.lock().unwrap();
             batch.iter().map(|(id, ..)| waiters.remove(id)).collect()
         };
+        // Whether newer changes to each item are still queued (read before
+        // the transaction: `push` holds this lock's neighbours while taking
+        // the cache's).
+        let newer: Vec<bool> = {
+            let nodes = self.pending_nodes.lock().unwrap();
+            batch.iter().map(|(_, op, ..)| nodes.get(&op_node(op)).is_some_and(|&n| n > 1)).collect()
+        };
         self.cache.write(|tx| {
-            for ((id, op, prepared, done), waiter) in batch.iter().zip(&waiters) {
-                self.finish_in_cache(tx, *id, op, prepared, done, waiter.is_some());
+            for (((id, op, prepared, done), waiter), newer) in batch.iter().zip(&waiters).zip(&newer) {
+                self.finish_in_cache(tx, *id, op, prepared, done, waiter.is_some(), *newer);
             }
         });
+        {
+            let mut nodes = self.pending_nodes.lock().unwrap();
+            for (_, op, ..) in &batch {
+                let node = op_node(op);
+                if let Some(n) = nodes.get_mut(&node) {
+                    *n -= 1;
+                    if *n == 0 {
+                        nodes.remove(&node);
+                    }
+                }
+            }
+        }
         // After the commit, and outside the transaction: `push` holds the
         // pending lock while queueing, which takes the cache's lock.
         for (_, op, ..) in &batch {
@@ -840,7 +873,10 @@ impl Uploader {
     /// The cache's side of finishing one change. Inside the batch's
     /// transaction: every cache access goes through `tx`, and only locks
     /// never held while taking the cache's lock may be taken here.
-    fn finish_in_cache(&self, tx: &Tx<'_>, id: u64, op: &Op, prepared: &Op, done: &Done, has_waiter: bool) {
+    /// `newer`: newer changes to the item are still queued, so its local
+    /// attributes are ahead of the server's.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_in_cache(&self, tx: &Tx<'_>, id: u64, op: &Op, prepared: &Op, done: &Done, has_waiter: bool, newer: bool) {
         let show = |p: &[u8]| String::from_utf8_lossy(p).into_owned();
 
         match (op, prepared, &done.result) {
@@ -856,9 +892,11 @@ impl Uploader {
                         n.version = Some(attr.version());
                         n.fetched_at = now_ms();
                         if n.object == Some(*object) {
-                            // No newer local changes: the server is now in sync.
+                            // No newer local content: the server is now in sync
+                            // (and its attributes too, unless newer changes to
+                            // them are queued).
                             n.dirty = false;
-                            n.attr = attr.clone();
+                            n.attr = merge_attrs(&n.attr, attr, false, newer);
                         }
                     });
                 }
@@ -898,7 +936,7 @@ impl Uploader {
                 self.resync_later(path);
             }
             (Op::Request { .. }, _, Ok(response)) => {
-                self.apply(tx, op, response, done);
+                self.apply(tx, op, response, done, newer);
                 if let (
                     Op::Request { request: Request::Rename { from, to, .. }, .. },
                     Op::Request { request: Request::Rename { from: sfrom, to: sto, .. }, .. },
@@ -1027,7 +1065,7 @@ impl Uploader {
 
     /// Bring the cache in line with a change the server has applied. Items
     /// are found by nid, since local changes may have moved them since.
-    fn apply(&self, tx: &Tx<'_>, op: &Op, response: &Response, done: &Done) {
+    fn apply(&self, tx: &Tx<'_>, op: &Op, response: &Response, done: &Done, newer: bool) {
         let Op::Request { request, node, other } = op else { return };
         let (node, other) = (*node, *other);
         let now = now_ms();
@@ -1047,12 +1085,7 @@ impl Uploader {
             move |n: &mut Node| {
                 n.version = Some(a.version());
                 n.fetched_at = now;
-                let local = n.attr.clone();
-                n.attr = a;
-                if n.dirty {
-                    n.attr.size = local.size;
-                    n.attr.mtime = local.mtime;
-                }
+                n.attr = merge_attrs(&n.attr, &a, n.dirty, newer);
                 if merged {
                     n.listing = false;
                 }
@@ -1178,6 +1211,38 @@ fn names_changed(op: &Op) -> Vec<&[u8]> {
         },
         Op::Store { .. } => vec![],
     }
+}
+
+/// The item a queued change is about (0 for none).
+fn op_node(op: &Op) -> u64 {
+    match op {
+        Op::Store { node, .. } | Op::Request { node, .. } => *node,
+    }
+}
+
+/// The server's attributes for an item after one of our changes, keeping
+/// what is newer locally: size and mtime of content not uploaded yet
+/// (`dirty`), and, while newer changes to the item are queued (`newer`),
+/// what attribute changes set (mode, owner, times) — else a chmod queued
+/// behind a mkdir would be undone, for a while, by the mkdir's result, and
+/// the kernel would check permissions against the old mode. (Not the size:
+/// a node's size isn't kept up to date while its content is written; the
+/// content file has it, and the server's is right once it's uploaded.)
+fn merge_attrs(local: &proto::Attr, server: &proto::Attr, dirty: bool, newer: bool) -> proto::Attr {
+    let mut a = server.clone();
+    if dirty {
+        a.size = local.size;
+        a.mtime = local.mtime;
+    }
+    if newer {
+        a.perm = local.perm;
+        a.uid = local.uid;
+        a.gid = local.gid;
+        a.atime = local.atime;
+        a.mtime = local.mtime;
+        a.ctime = local.ctime;
+    }
+    a
 }
 
 /// Count `path` once more (copying it only if it's new).

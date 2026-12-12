@@ -1149,8 +1149,21 @@ impl Filesystem for MoshFs {
         self.rt.spawn(async move {
             // (name, kind, cached node, server attributes)
             let entries: Vec<(Vec<u8>, Kind, Option<crate::cache::Node>, Option<Attr>)> = match &cached {
+                // An entry's attributes go with it only if they're fresh
+                // themselves: a listing can be current (no names added or
+                // removed) while a file in it was rewritten on the server.
+                // Without them, the kernel looks the entry up when needed.
                 Some(c) => match c.list(&bytes(&path)).await {
-                    Ok(children) => children.into_iter().map(|(name, node)| (name, node.attr.kind, Some(node), None)).collect(),
+                    Ok(children) => {
+                        let dir = bytes(&path);
+                        children
+                            .into_iter()
+                            .map(|(name, node)| {
+                                let fresh = c.usable(&crate::cached::join(&dir, &name), &node);
+                                (name, node.attr.kind, fresh.then_some(node), None)
+                            })
+                            .collect()
+                    }
                     Err(errno) => return reply.error(errno),
                 },
                 None => match rpc.call(P::ReadDir { path: bytes(&path) }).await {

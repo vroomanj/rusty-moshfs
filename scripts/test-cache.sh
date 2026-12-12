@@ -461,6 +461,23 @@ check "the folder lists the server's new file too" bash -c "ls '$M/both' | grep 
 check "  ...and it reads" [ "$(cat "$M/both/theirs" 2>/dev/null)" = theirs ]
 unmount_fs
 
+echo "== a chmod queued behind a mkdir isn't undone by the mkdir's result"
+# Both queued while the server is frozen; then the chmod's reply is lost
+# (1 in 2 dropped), and while it is retried the mkdir's result is in: the
+# folder must keep its new mode (the kernel checks permissions against it).
+MOSHFS_TEST_DROP_REPLY_EVERY=2 mount_fs perms --attr-timeout 0
+ls "$M" >/dev/null
+freeze
+mkdir "$M/locked"
+chmod 644 "$M/locked"
+thaw
+modes=$(for _ in $(seq 400); do stat -c %a "$M/locked"; done | sort -u | tr '\n' ' ')
+check "the folder never shows its old mode meanwhile (saw: $modes)" [ "$modes" = "644 " ]
+sync "$M"
+check "  ...and the server ends with that mode" [ "$(stat -c %a "$E/locked")" = 644 ]
+chmod 755 "$M/locked" "$E/locked"
+unmount_fs
+
 echo "== renaming one name of a file onto another"
 mount_fs hardlinks
 echo shared >"$M/hl1"
