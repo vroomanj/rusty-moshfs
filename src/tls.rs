@@ -77,8 +77,19 @@ pub fn size_socket_buffers(socket: &std::net::UdpSocket) -> Option<String> {
     })
 }
 
+/// OpenSSL for the handshake (X25519MLKEM768 key exchange, signatures,
+/// randomness), ring for the cipher suites: these encrypt every packet, and
+/// ring's are 3-4x faster per packet (it sets up its keys once, where the
+/// OpenSSL provider builds a cipher context for each packet).
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls_openssl::default_provider())
+    Arc::new(CryptoProvider {
+        cipher_suites: vec![
+            rustls::crypto::ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
+            rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
+            rustls::crypto::ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        ],
+        ..rustls_openssl::default_provider()
+    })
 }
 
 fn transport() -> quinn::TransportConfig {
@@ -275,6 +286,16 @@ mod tests {
         assert_eq!(c.negotiated_key_exchange_group().unwrap().name(), NamedGroup::X25519MLKEM768);
         assert_eq!(s.negotiated_key_exchange_group().unwrap().name(), NamedGroup::X25519MLKEM768);
         assert_eq!(c.alpn_protocol(), Some(ALPN));
+        assert_eq!(c.negotiated_cipher_suite().unwrap().suite(), rustls::CipherSuite::TLS13_AES_256_GCM_SHA384);
+        // Packets are encrypted by ring's implementation of it.
+        let ring_suite = rustls::crypto::ring::cipher_suite::TLS13_AES_256_GCM_SHA384;
+        let (rustls::SupportedCipherSuite::Tls13(used), rustls::SupportedCipherSuite::Tls13(ring)) =
+            (c.negotiated_cipher_suite().unwrap(), ring_suite)
+        else {
+            panic!("TLS 1.3 suites")
+        };
+        assert!(std::ptr::eq(used, ring), "the negotiated suite should be ring's");
+        assert!(used.quic.is_some(), "and usable for QUIC");
         println!(
             "key exchange: {:?}, cipher suite: {:?}",
             c.negotiated_key_exchange_group().unwrap().name(),

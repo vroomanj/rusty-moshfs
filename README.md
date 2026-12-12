@@ -230,12 +230,15 @@ window grows (slow start).
 
 ## Crypto
 
-TLS 1.3 via [rustls](https://github.com/rustls/rustls) with the
-[rustls-openssl](https://github.com/tofay/rustls-openssl) provider, using a
-vendored OpenSSL (3.5+, which has ML-KEM). Sessions negotiate
-**X25519MLKEM768** (hybrid post-quantum) key exchange with
-TLS13_AES_256_GCM_SHA384; `cargo test` checks this. quinn also compiles in
-`ring`, used only for its internal stateless-reset and retry-token HMACs.
+TLS 1.3 via [rustls](https://github.com/rustls/rustls). The handshake uses
+the [rustls-openssl](https://github.com/tofay/rustls-openssl) provider with a
+vendored OpenSSL (3.5+, which has ML-KEM): sessions negotiate
+**X25519MLKEM768** (hybrid post-quantum) key exchange, and OpenSSL makes
+the certificate and checks its signature. Packets are encrypted with
+TLS13_AES_256_GCM_SHA384 as implemented by [ring](https://github.com/briansmith/ring)
+(which quinn compiles in anyway): 3-4x faster per packet than the OpenSSL
+provider, which builds a new cipher context for every packet. `cargo test`
+checks the key exchange, the cipher suite, and that it is ring's.
 
 ## Build
 
