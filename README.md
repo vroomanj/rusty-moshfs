@@ -56,8 +56,11 @@ not sequenced.
 ## The cache
 
 By default the client keeps a local copy of what it has seen: attributes,
-directory listings and file contents, in `~/.cache/moshfs/<id>/` (SQLite
-plus one file per cached content). Like mosh's local echo, most operations
+directory listings and file contents, in `~/.cache/moshfs/<id>/` (a
+database plus one file per cached content). While mounted, everything but
+the contents is held in memory, and file operations work on that alone; a
+background thread writes the changes to the database every few
+milliseconds, each batch as one transaction holding the state of one moment. Like mosh's local echo, most operations
 then don't wait for the network:
 
 - **Reads** of cached files and listings are local. File contents are
@@ -82,8 +85,12 @@ then don't wait for the network:
   started from. If the server's file is any other version, or the changes
   cover more than half the file, the whole file is sent instead. The queue is sent in the background, in order, with up to
   `--max-inflight` (default 128) changes in flight. The queue survives
-  crashes and is resumed by the next mount of the same directory.
-- **`fsync(file)`** waits until that file is uploaded and flushed to the
+  crashes and is resumed by the next mount of the same directory. Like a
+  local file system, the cache saves changes a few milliseconds after
+  making them: if moshfs itself crashes or is killed (`kill -9`), the last
+  few milliseconds of changes can be lost, but never part of one, and never
+  anything an `fsync` or `sync` returned for.
+- **`fsync(file)`** saves the cache, then waits until that file is uploaded and flushed to the
   server's disk. **`sync ~/mnt`** (with the directory argument) waits until
   everything is uploaded, then flushes the server's filesystem. Uploads
   nobody waits for aren't flushed individually (like a local disk's page
@@ -151,7 +158,7 @@ the server is local, so this measures round trips and CPU, not bandwidth):
 | read them again | 33.9 s | 0.03 s | 0.03 s |
 | read a 50 MB file | 5.4 s | 0.6 s | 0.12 s |
 | write a 50 MB file, then sync | | 0.6 s | 0.26 s |
-| `cp -a` of 3,700 files, then sync | | 8.4 s | 2.4 s |
+| `cp -a` of 3,700 files, then sync | | 8.4 s | 1.7 s |
 | append to 200 files, then sync | 34.0 s | 0.4 s | 0.19 s |
 
 How it gets there:
@@ -164,11 +171,11 @@ How it gets there:
   consecutive attribute changes to a file are merged while queued.
 - The kernel keeps attributes, "not found" answers and file pages between
   opens for `--attr-timeout`, and listings carry attributes (READDIRPLUS).
-- The cache's SQLite statements are prepared once and reused, and it runs
-  in exclusive locking mode (only one process ever uses a cache). Each
-  change is one transaction; finished uploads are recorded up to 32 per
-  transaction, and new changes reach the uploader in memory rather than
-  being read back from the queue table.
+- The cache works in memory and saves in the background, so file
+  operations never wait for the database; repeated changes to one item are
+  saved once, and a change uploaded within a few milliseconds of being made
+  never reaches the disk at all. Memory use grows with the number of cached
+  items (a few hundred bytes each).
 - Both ends ask for 8 MiB UDP socket buffers. Linux's default limit is
   208 KiB (about 90 packets): a burst bigger than that is dropped, and QUIC
   slows down on any loss. The client says so when it gets less than 2 MiB;

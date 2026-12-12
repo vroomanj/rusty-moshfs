@@ -17,14 +17,16 @@
 
 use crate::proto::{self, Attr, Patch, Request, Version};
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::cell::{Cell, RefCell};
-use std::sync::{Mutex, MutexGuard};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 /// What the cache knows about one path.
 #[derive(Clone, Debug)]
@@ -120,23 +122,6 @@ fn request_name(r: &Request) -> &'static str {
     }
 }
 
-pub struct Cache {
-    /// Every change runs as a transaction (`write`), holding this
-    /// throughout: read-modify-write sequences from different threads (FUSE,
-    /// uploader) can't overwrite each other, and many changes can share one
-    /// commit.
-    db: Mutex<Connection>,
-    objects: PathBuf,
-    pub recovered: PathBuf,
-    limit: u64,
-    /// Objects referenced by queued uploads, with counts (in memory, for
-    /// the per-write "is it frozen?" check).
-    frozen: Mutex<HashMap<u64, usize>>,
-    /// Objects open by the FUSE layer, with counts; never evicted.
-    open: Mutex<HashMap<u64, usize>>,
-    _lock: File,
-}
-
 /// Run SQL through the connection's statement cache: preparing a statement
 /// (parsing its SQL) costs more than running it, and these run constantly.
 trait CachedSql {
@@ -226,14 +211,7 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-const NODE_BY_PATH: &str =
-    "SELECT path, nid, attr, version, fetched_at, listing, object, dirty FROM nodes WHERE path = ?1";
-const NODE_BY_NID: &str =
-    "SELECT path, nid, attr, version, fetched_at, listing, object, dirty FROM nodes WHERE nid = ?1";
-const NODES_BY_PARENT: &str =
-    "SELECT path, nid, attr, version, fetched_at, listing, object, dirty FROM nodes WHERE parent = ?1";
-
-/// A row selected by NODE_BY_PATH and friends.
+/// A row of the nodes table: (path, node); None if unreadable.
 fn node_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<(Vec<u8>, Node)>> {
     let attr: Vec<u8> = row.get(2)?;
     let version: Option<Vec<u8>> = row.get(3)?;
@@ -250,32 +228,6 @@ fn node_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<(Vec<u8>, N
             dirty: row.get(7)?,
         },
     )))
-}
-
-/// Delete `path` and everything below it; returns the objects they held.
-fn delete_rows(db: &Connection, path: &[u8]) -> Vec<u64> {
-    let (lo, hi) = below(path);
-    let objects: Vec<i64> = db
-        .prepare("SELECT object FROM nodes WHERE (path = ?1 OR (path >= ?2 AND path < ?3)) AND object IS NOT NULL")
-        .and_then(|mut s| s.query_map(params![path, lo, hi], |r| r.get(0))?.collect())
-        .unwrap_or_default();
-    let _ = db.run("DELETE FROM nodes WHERE path = ?1 OR (path >= ?2 AND path < ?3)", params![path, lo, hi]);
-    objects.into_iter().map(|o| o as u64).collect()
-}
-
-/// Move the rows of `from` and everything below it to `to` (which must be free).
-fn move_rows(db: &Connection, from: &[u8], to: &[u8]) {
-    let (lo, hi) = below(from);
-    let paths: Vec<Vec<u8>> = db
-        .prepare("SELECT path FROM nodes WHERE path = ?1 OR (path >= ?2 AND path < ?3)")
-        .and_then(|mut s| s.query_map(params![from, lo, hi], |r| r.get(0))?.collect())
-        .unwrap_or_default();
-    let Ok(mut update) = db.prepare_cached("UPDATE nodes SET path = ?1, parent = ?2 WHERE path = ?3") else { return };
-    for old in paths {
-        let mut new = to.to_vec();
-        new.extend_from_slice(&old[from.len()..]);
-        let _ = update.execute(params![new, parent_of(&new), old]);
-    }
 }
 
 /// "a/b/c" -> "a/b", "a" -> "", "" -> None.
@@ -301,6 +253,462 @@ fn below(path: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (lo, hi)
 }
 
+/// Changes are written to disk this long after the first one, together
+/// (sooner when someone waits for them: fsync, sync, unmount).
+const SAVE_DELAY: Duration = Duration::from_millis(5);
+
+/// Everything the cache knows, in memory. File operations work on this
+/// alone; a background thread saves changes to the database (see `Saver`).
+#[derive(Default)]
+struct Mem {
+    nodes: BTreeMap<Vec<u8>, Node>,
+    /// nid -> path.
+    by_nid: HashMap<u64, Vec<u8>>,
+    /// Directory path -> names of its cached children.
+    children: HashMap<Vec<u8>, BTreeSet<Vec<u8>>>,
+    /// Server inode -> nids (the names of a hard-linked file).
+    by_ino: HashMap<u64, HashSet<u64>>,
+    /// Object -> nids of the nodes whose content it holds.
+    by_object: HashMap<u64, HashSet<u64>>,
+    objects: HashMap<u64, Object>,
+    queue: BTreeMap<u64, Queued>,
+    /// Objects referenced by queued uploads, with counts: immutable.
+    frozen: HashMap<u64, usize>,
+    /// Objects open by the FUSE layer, with counts; never evicted.
+    open: HashMap<u64, usize>,
+    /// The last ids handed out. Never reused: a queued change may still
+    /// name a deleted node.
+    last_nid: u64,
+    last_object: u64,
+    last_op: u64,
+    /// What changed since the last save.
+    unsaved: Unsaved,
+}
+
+#[derive(Clone)]
+struct Object {
+    size: u64,
+    used_at: i64,
+    /// Which pieces are present; None if all of them.
+    blocks: Option<Blocks>,
+}
+
+#[derive(Clone)]
+struct Queued {
+    op: Op,
+    patch: Option<Patch>,
+}
+
+#[derive(Default)]
+struct Unsaved {
+    nodes: HashSet<Vec<u8>>,
+    objects: HashSet<u64>,
+    queue: HashSet<u64>,
+    counters: bool,
+}
+
+/// The current state of everything changed since the last save (None:
+/// deleted), taken under the lock and written outside it.
+struct Snapshot {
+    nodes: Vec<(Vec<u8>, Option<Node>)>,
+    objects: Vec<(u64, Option<Object>)>,
+    queue: Vec<(u64, Option<Queued>)>,
+    counters: Option<(u64, u64, u64)>,
+}
+
+fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    if dir.is_empty() {
+        return name.to_vec();
+    }
+    let mut p = Vec::with_capacity(dir.len() + 1 + name.len());
+    p.extend_from_slice(dir);
+    p.push(b'/');
+    p.extend_from_slice(name);
+    p
+}
+
+fn name_of(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(i) => &path[i + 1..],
+        None => path,
+    }
+}
+
+impl Mem {
+    /// Add a node at a free path, with a nid no other node has.
+    fn insert(&mut self, path: Vec<u8>, node: Node) {
+        if let Some(parent) = parent_of(&path) {
+            self.children.entry(parent).or_default().insert(name_of(&path).to_vec());
+        }
+        if node.attr.ino != 0 {
+            self.by_ino.entry(node.attr.ino).or_default().insert(node.nid);
+        }
+        if let Some(object) = node.object {
+            self.by_object.entry(object).or_default().insert(node.nid);
+        }
+        self.by_nid.insert(node.nid, path.clone());
+        self.unsaved.nodes.insert(path.clone());
+        self.nodes.insert(path, node);
+    }
+
+    fn remove(&mut self, path: &[u8]) -> Option<Node> {
+        let node = self.nodes.remove(path)?;
+        if let Some(parent) = parent_of(path) {
+            if let Some(names) = self.children.get_mut(&parent) {
+                names.remove(name_of(path));
+                if names.is_empty() {
+                    self.children.remove(&parent);
+                }
+            }
+        }
+        if let Some(nids) = self.by_ino.get_mut(&node.attr.ino) {
+            nids.remove(&node.nid);
+            if nids.is_empty() {
+                self.by_ino.remove(&node.attr.ino);
+            }
+        }
+        if let Some(object) = node.object {
+            self.unlink_object_ref(object, node.nid);
+        }
+        if self.by_nid.get(&node.nid).is_some_and(|p| p == path) {
+            self.by_nid.remove(&node.nid);
+        }
+        self.unsaved.nodes.insert(path.to_vec());
+        Some(node)
+    }
+
+    fn unlink_object_ref(&mut self, object: u64, nid: u64) {
+        if let Some(nids) = self.by_object.get_mut(&object) {
+            nids.remove(&nid);
+            if nids.is_empty() {
+                self.by_object.remove(&object);
+            }
+        }
+    }
+
+    /// The paths of `path` and everything below it.
+    fn subtree(&self, path: &[u8]) -> Vec<Vec<u8>> {
+        if path.is_empty() {
+            return self.nodes.keys().cloned().collect();
+        }
+        let (lo, hi) = below(path);
+        let mut paths: Vec<Vec<u8>> = self.nodes.range(lo..hi).map(|(p, _)| p.clone()).collect();
+        if self.nodes.contains_key(path) {
+            paths.push(path.to_vec());
+        }
+        paths
+    }
+
+    fn put(&mut self, path: &[u8], mut node: Node, unlink: &mut Vec<u64>) -> u64 {
+        if node.nid == 0 {
+            self.last_nid += 1;
+            node.nid = self.last_nid;
+            self.unsaved.counters = true;
+        }
+        let nid = node.nid;
+        // The same node moving here from elsewhere: it isn't there any more.
+        if let Some(other) = self.by_nid.get(&nid).filter(|p| p.as_slice() != path).cloned() {
+            self.remove(&other);
+        }
+        // Whatever was here is replaced.
+        let old_object = self.remove(path).and_then(|n| n.object);
+        let new_object = node.object;
+        self.insert(path.to_vec(), node);
+        if let Some(old) = old_object.filter(|&o| Some(o) != new_object) {
+            self.release_object(old, unlink);
+        }
+        nid
+    }
+
+    /// Change a node where it is; returns false if it isn't cached.
+    fn update(&mut self, path: &[u8], f: impl FnOnce(&mut Node), unlink: &mut Vec<u64>) -> bool {
+        let Some(node) = self.nodes.get_mut(path) else { return false };
+        let (nid, ino, object) = (node.nid, node.attr.ino, node.object);
+        f(node);
+        node.nid = nid; // permanent
+        let (new_ino, new_object) = (node.attr.ino, node.object);
+        if new_ino != ino {
+            if let Some(nids) = self.by_ino.get_mut(&ino) {
+                nids.remove(&nid);
+                if nids.is_empty() {
+                    self.by_ino.remove(&ino);
+                }
+            }
+            if new_ino != 0 {
+                self.by_ino.entry(new_ino).or_default().insert(nid);
+            }
+        }
+        if new_object != object {
+            if let Some(new) = new_object {
+                self.by_object.entry(new).or_default().insert(nid);
+            }
+            if let Some(old) = object {
+                self.unlink_object_ref(old, nid);
+                self.release_object(old, unlink);
+            }
+        }
+        self.unsaved.nodes.insert(path.to_vec());
+        true
+    }
+
+    /// Delete an object if nothing refers to it any more; its file is
+    /// added to `unlink`, for deleting once the lock is released.
+    fn release_object(&mut self, id: u64, unlink: &mut Vec<u64>) {
+        if self.frozen.contains_key(&id) || self.open.contains_key(&id) || self.by_object.contains_key(&id) {
+            return;
+        }
+        if self.objects.remove(&id).is_some() {
+            self.unsaved.objects.insert(id);
+            unlink.push(id);
+        }
+    }
+
+    fn take_snapshot(&mut self) -> Snapshot {
+        let unsaved = std::mem::take(&mut self.unsaved);
+        Snapshot {
+            nodes: unsaved.nodes.into_iter().map(|p| { let n = self.nodes.get(&p).cloned(); (p, n) }).collect(),
+            objects: unsaved.objects.into_iter().map(|id| (id, self.objects.get(&id).cloned())).collect(),
+            queue: unsaved.queue.into_iter().map(|id| (id, self.queue.get(&id).cloned())).collect(),
+            counters: unsaved.counters.then_some((self.last_nid, self.last_object, self.last_op)),
+        }
+    }
+
+    /// A save failed: what it held is still unsaved.
+    fn restore_unsaved(&mut self, s: &Snapshot) {
+        self.unsaved.nodes.extend(s.nodes.iter().map(|(p, _)| p.clone()));
+        self.unsaved.objects.extend(s.objects.iter().map(|(id, _)| *id));
+        self.unsaved.queue.extend(s.queue.iter().map(|(id, _)| *id));
+        self.unsaved.counters |= s.counters.is_some();
+    }
+}
+
+pub struct Cache {
+    shared: Arc<Shared>,
+    objects: PathBuf,
+    pub recovered: PathBuf,
+    limit: u64,
+    saver: Mutex<Option<std::thread::JoinHandle<()>>>,
+    _lock: File,
+}
+
+struct Shared {
+    mem: Mutex<Mem>,
+    save: Mutex<SaveState>,
+    saved: Condvar,
+}
+
+#[derive(Default)]
+struct SaveState {
+    /// Something changed since the saver last looked.
+    changed: bool,
+    /// Saves asked for (by `flush`), and the last one done.
+    requested: u64,
+    done: u64,
+    /// Whether the last save worked.
+    ok: bool,
+    stop: bool,
+}
+
+/// The cache open in this process, so it can be saved before exiting
+/// without unwinding (`save_before_exit`).
+static OPEN: Mutex<Option<std::sync::Weak<Shared>>> = Mutex::new(None);
+
+/// Write what the open cache hasn't saved yet; for exiting the process
+/// without dropping it (std::process::exit).
+pub fn save_before_exit() {
+    let shared = OPEN.lock().unwrap().as_ref().and_then(|w| w.upgrade());
+    if let Some(shared) = shared {
+        shared.flush();
+    }
+}
+
+impl Shared {
+    /// Wake the saver: something changed.
+    fn changed(&self) {
+        let mut s = self.save.lock().unwrap();
+        if !s.changed {
+            s.changed = true;
+            self.saved.notify_all();
+        }
+    }
+
+    /// Save everything changed so far, and wait for it. False if the
+    /// database write failed.
+    fn flush(&self) -> bool {
+        let mut s = self.save.lock().unwrap();
+        if s.stop {
+            return s.ok;
+        }
+        s.requested += 1;
+        let ticket = s.requested;
+        self.saved.notify_all();
+        while s.done < ticket && !s.stop {
+            s = self.saved.wait(s).unwrap();
+        }
+        s.ok
+    }
+}
+
+/// The saver thread: writes changes to the database, a few milliseconds'
+/// worth at a time, each save one transaction holding the state as of one
+/// moment (so a crash leaves a consistent cache, just slightly behind).
+fn saver(shared: Arc<Shared>, db: Connection) {
+    loop {
+        let (ticket, stop) = {
+            let mut s = shared.save.lock().unwrap();
+            while !s.changed && s.requested == s.done && !s.stop {
+                s = shared.saved.wait(s).unwrap();
+            }
+            if s.requested == s.done && !s.stop {
+                // Let more changes gather, unless someone is waiting.
+                s = shared.saved.wait_timeout_while(s, SAVE_DELAY, |s| s.requested == s.done && !s.stop).unwrap().0;
+            }
+            s.changed = false;
+            (s.requested, s.stop)
+        };
+        let ok = save(&shared, &db);
+        {
+            let mut s = shared.save.lock().unwrap();
+            s.done = s.done.max(ticket);
+            s.ok = ok;
+            shared.saved.notify_all();
+        }
+        if stop {
+            if ok {
+                let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+            }
+            return;
+        }
+        if !ok {
+            // Disk full or similar: don't spin; it stays unsaved meanwhile.
+            std::thread::sleep(Duration::from_secs(1));
+            shared.changed();
+        }
+    }
+}
+
+/// Write what changed since the last save, in one transaction.
+fn save(shared: &Shared, db: &Connection) -> bool {
+    let snap = shared.mem.lock().unwrap().take_snapshot();
+    if snap.nodes.is_empty() && snap.objects.is_empty() && snap.queue.is_empty() && snap.counters.is_none() {
+        return true;
+    }
+    let result = (|| -> rusqlite::Result<()> {
+        db.run("BEGIN", [])?;
+        // Deletions first: a node moved since keeps its nid (unique).
+        for (path, node) in &snap.nodes {
+            if node.is_none() {
+                db.run("DELETE FROM nodes WHERE path = ?1", [path])?;
+            }
+        }
+        for (path, node) in &snap.nodes {
+            let Some(node) = node else { continue };
+            db.run(
+                "INSERT OR REPLACE INTO nodes (path, parent, nid, ino, attr, version, fetched_at, listing, object, dirty)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    path,
+                    parent_of(path),
+                    node.nid as i64,
+                    node.attr.ino as i64,
+                    proto::encode(&node.attr),
+                    node.version.map(|v| proto::encode(&v)),
+                    node.fetched_at,
+                    node.listing,
+                    node.object.map(|o| o as i64),
+                    node.dirty,
+                ],
+            )?;
+        }
+        for (id, object) in &snap.objects {
+            let id = *id as i64;
+            match object {
+                Some(o) => {
+                    db.run(
+                        "INSERT OR REPLACE INTO objects (id, size, used_at) VALUES (?1, ?2, ?3)",
+                        params![id, o.size as i64, o.used_at],
+                    )?;
+                    match &o.blocks {
+                        Some(b) => db.run(
+                            "INSERT OR REPLACE INTO partial (object, blocks) VALUES (?1, ?2)",
+                            params![id, b.encode()],
+                        )?,
+                        None => db.run("DELETE FROM partial WHERE object = ?1", [id])?,
+                    };
+                }
+                None => {
+                    db.run("DELETE FROM objects WHERE id = ?1", [id])?;
+                    db.run("DELETE FROM partial WHERE object = ?1", [id])?;
+                }
+            }
+        }
+        for (id, queued) in &snap.queue {
+            let id = *id as i64;
+            match queued {
+                Some(q) => {
+                    db.run(
+                        "INSERT OR REPLACE INTO queue (id, op, object) VALUES (?1, ?2, ?3)",
+                        params![id, proto::encode(&q.op), q.op.object().map(|o| o as i64)],
+                    )?;
+                    match &q.patch {
+                        Some(p) => db.run(
+                            "INSERT OR REPLACE INTO patches (op, patch) VALUES (?1, ?2)",
+                            params![id, proto::encode(p)],
+                        )?,
+                        None => db.run("DELETE FROM patches WHERE op = ?1", [id])?,
+                    };
+                }
+                None => {
+                    db.run("DELETE FROM queue WHERE id = ?1", [id])?;
+                    db.run("DELETE FROM patches WHERE op = ?1", [id])?;
+                }
+            }
+        }
+        if let Some((nid, object, op)) = snap.counters {
+            for (name, value) in [("nid", nid), ("object", object), ("op", op)] {
+                db.run(
+                    "INSERT INTO counters (name, value) VALUES (?1, ?2)
+                     ON CONFLICT(name) DO UPDATE SET value = MAX(value, ?2)",
+                    params![name, value as i64],
+                )?;
+            }
+        }
+        db.run("COMMIT", [])?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => true,
+        Err(e) => {
+            say!("moshfs: cannot save the cache: {e}");
+            let _ = db.run("ROLLBACK", []);
+            shared.mem.lock().unwrap().restore_unsaved(&snap);
+            false
+        }
+    }
+}
+
+thread_local! {
+    /// Whether this thread is inside `Cache::write`. The cache's lock is
+    /// then held, so a direct call into the cache (instead of through the
+    /// Tx) would deadlock: it panics with a message instead.
+    static IN_TX: Cell<bool> = const { Cell::new(false) };
+}
+
+struct InTx;
+
+impl InTx {
+    fn enter() -> InTx {
+        IN_TX.set(true);
+        InTx
+    }
+}
+
+impl Drop for InTx {
+    fn drop(&mut self) {
+        IN_TX.set(false);
+    }
+}
+
 impl Cache {
     pub fn open(dir: &Path, limit: u64) -> Result<Cache> {
         let objects = dir.join("objects");
@@ -315,13 +723,11 @@ impl Cache {
         }
 
         let db = Connection::open(dir.join("cache.db"))?;
-        // WAL with synchronous=NORMAL: a crash of moshfs loses nothing; a
+        // WAL with synchronous=NORMAL: commits don't wait for the disk; a
         // power cut may lose the last moments, like a local disk.
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
-        // Only this process uses the cache (the lock file sees to that), so
-        // SQLite needn't coordinate with others through shared memory on
-        // every transaction.
+        // Only this process uses the database (the lock file sees to that).
         db.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
         db.set_prepared_statement_cache_capacity(64);
         let schema: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -364,80 +770,78 @@ impl Cache {
                  used_at INTEGER NOT NULL DEFAULT 0);
              CREATE INDEX IF NOT EXISTS objects_used ON objects(used_at);",
         )?;
+        collect_garbage(&db, &objects)?;
+        let mem = load(&db)?;
 
-        let mut frozen = HashMap::new();
-        {
-            let mut stmt = db.prepare_cached("SELECT object FROM queue WHERE object IS NOT NULL")?;
-            for object in stmt.query_map([], |row| row.get::<_, i64>(0))? {
-                *frozen.entry(object? as u64).or_insert(0) += 1;
-            }
-        }
-
-        let cache = Cache {
-            db: Mutex::new(db),
-            objects,
-            recovered,
-            limit,
-            frozen: Mutex::new(frozen),
-            open: Mutex::new(HashMap::new()),
-            _lock: lock,
+        let shared = Arc::new(Shared {
+            mem: Mutex::new(mem),
+            save: Mutex::new(SaveState { ok: true, ..SaveState::default() }),
+            saved: Condvar::new(),
+        });
+        *OPEN.lock().unwrap() = Some(Arc::downgrade(&shared));
+        let saver = {
+            let shared = shared.clone();
+            std::thread::Builder::new().name("moshfs-cache".into()).spawn(move || saver(shared, db))?
         };
-        cache.collect_garbage()?;
-        Ok(cache)
+        Ok(Cache { shared, objects, recovered, limit, saver: Mutex::new(Some(saver)), _lock: lock })
     }
 
-    // ----- transactions ----------------------------------------------------
-
-    /// The connection, for one statement (or a read). Not from inside a
-    /// transaction on this thread: that holds the lock already.
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    /// The in-memory state, for one quick look or change. Not from inside
+    /// a transaction on this thread: that holds the lock already.
+    fn mem(&self) -> MutexGuard<'_, Mem> {
         assert!(
             !IN_TX.get(),
             "moshfs bug: the cache was called directly from inside one of its transactions (use the Tx)"
         );
-        self.db.lock().unwrap()
+        self.shared.mem.lock().unwrap()
     }
 
     /// Run `f` as one transaction, holding the cache's lock throughout:
-    /// nothing else sees it half done, a crash undoes it, and all its
-    /// changes share one commit. Object files it frees are deleted after
-    /// the commit, outside the lock.
+    /// nothing else sees it half done, and it is saved as a whole. Object
+    /// files it frees are deleted afterwards, outside the lock.
     pub fn write<T>(&self, f: impl FnOnce(&Tx<'_>) -> T) -> T {
-        let db = self.conn();
-        if let Err(e) = db.run("BEGIN", []) {
-            say!("moshfs: cannot start a cache transaction: {e}");
-        }
-        let tx = Tx { db: &db, cache: self, unlink: RefCell::new(Vec::new()) };
+        let tx = Tx { mem: RefCell::new(self.mem()), unlink: RefCell::new(Vec::new()) };
         let result = {
             let _inside = InTx::enter();
             f(&tx)
         };
         let unlink = tx.unlink.into_inner();
-        if let Err(e) = db.run("COMMIT", []) {
-            say!("moshfs: cache write failed: {e}");
-            let _ = db.run("ROLLBACK", []);
-        }
-        drop(db);
+        drop(tx.mem);
+        self.shared.changed();
         for id in unlink {
             let _ = fs::remove_file(self.object_path(id));
         }
         result
     }
 
+    /// A quick change outside any transaction.
+    fn change<T>(&self, f: impl FnOnce(&mut Mem, &mut Vec<u64>) -> T) -> T {
+        let mut unlink = Vec::new();
+        let result = f(&mut self.mem(), &mut unlink);
+        self.shared.changed();
+        for id in unlink {
+            let _ = fs::remove_file(self.object_path(id));
+        }
+        result
+    }
+
+    /// Save everything changed so far to disk, and wait for it (fsync,
+    /// sync). False if that failed.
+    pub fn flush(&self) -> bool {
+        self.shared.flush()
+    }
+
     // ----- nodes -----------------------------------------------------------
 
     pub fn get(&self, path: &[u8]) -> Option<Node> {
-        let db = self.conn();
-        read_node(&db, NODE_BY_PATH, &path).map(|(_, node)| node)
+        self.mem().nodes.get(path).cloned()
     }
 
     /// The node with this nid, and where it is now.
     pub fn get_by_nid(&self, nid: u64) -> Option<(Vec<u8>, Node)> {
-        if nid == 0 {
-            return None;
-        }
-        let db = self.conn();
-        read_node(&db, NODE_BY_NID, &(nid as i64))
+        let mem = self.mem();
+        let path = mem.by_nid.get(&nid)?;
+        Some((path.clone(), mem.nodes.get(path)?.clone()))
     }
 
     /// Store a node at `path`; returns its nid (assigning one if it had none).
@@ -450,26 +854,13 @@ impl Cache {
         self.write(|tx| tx.update(path, f))
     }
 
-    /// See `Tx::modify`.
-    pub fn modify(&self, path: &[u8], f: impl FnOnce(Option<Node>) -> Option<Node>) -> Option<Node> {
-        self.write(|tx| tx.modify(path, f))
-    }
-
-    /// The cached children of `path`: (name, node). One query.
+    /// The cached children of `path`: (name, node), by name.
     pub fn children(&self, path: &[u8]) -> Vec<(Vec<u8>, Node)> {
-        let db = self.conn();
-        let rows: Vec<(Vec<u8>, Node)> = db
-            .prepare_cached(NODES_BY_PARENT)
-            .and_then(|mut s| s.query_map([path], node_from_row)?.filter_map(|r| r.transpose()).collect())
-            .unwrap_or_default();
-        rows.into_iter()
-            .map(|(p, node)| {
-                let name = match p.iter().rposition(|&b| b == b'/') {
-                    Some(i) => p[i + 1..].to_vec(),
-                    None => p,
-                };
-                (name, node)
-            })
+        let mem = self.mem();
+        let Some(names) = mem.children.get(path) else { return Vec::new() };
+        names
+            .iter()
+            .filter_map(|name| mem.nodes.get(&join(path, name)).map(|n| (name.clone(), n.clone())))
             .collect()
     }
 
@@ -496,12 +887,14 @@ impl Cache {
 
     /// A new, empty object.
     pub fn new_object(&self) -> std::io::Result<(u64, File)> {
-        let id = {
-            let db = self.conn();
-            db.run("INSERT INTO objects (size, used_at) VALUES (0, ?1)", [now_ms()])
-                .map_err(std::io::Error::other)?;
-            db.last_insert_rowid() as u64
-        };
+        let id = self.change(|m, _| {
+            m.last_object += 1;
+            m.unsaved.counters = true;
+            let id = m.last_object;
+            m.objects.insert(id, Object { size: 0, used_at: now_ms(), blocks: None });
+            m.unsaved.objects.insert(id);
+            id
+        });
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(self.object_path(id))?;
         Ok((id, file))
     }
@@ -535,384 +928,311 @@ impl Cache {
 
     /// Which pieces of an object are present; None if it's complete.
     pub fn blocks(&self, id: u64) -> Option<Blocks> {
-        let db = self.conn();
-        db.row("SELECT blocks FROM partial WHERE object = ?1", [id as i64], |r| r.get::<_, Vec<u8>>(0))
-            .optional()
-            .ok()
-            .flatten()
-            .and_then(|raw| Blocks::decode(&raw))
+        self.mem().objects.get(&id).and_then(|o| o.blocks.clone())
     }
 
     /// Record which pieces are present (None: all of them).
     pub fn set_blocks(&self, id: u64, blocks: Option<&Blocks>) {
-        let db = self.conn();
-        let _ = match blocks {
-            Some(b) if !b.all() => db.run(
-                "INSERT OR REPLACE INTO partial (object, blocks) VALUES (?1, ?2)",
-                params![id as i64, b.encode()],
-            ),
-            _ => db.run("DELETE FROM partial WHERE object = ?1", [id as i64]),
-        };
+        self.change(|m, _| {
+            if let Some(o) = m.objects.get_mut(&id) {
+                o.blocks = blocks.filter(|b| !b.all()).cloned();
+                m.unsaved.objects.insert(id);
+            }
+        })
     }
 
     pub fn set_object_size(&self, id: u64, size: u64) {
-        let db = self.conn();
-        let _ = db.run(
-            "UPDATE objects SET size = ?1, used_at = ?2 WHERE id = ?3",
-            params![size as i64, now_ms(), id as i64],
-        );
+        self.change(|m, _| {
+            if let Some(o) = m.objects.get_mut(&id) {
+                o.size = size;
+                o.used_at = now_ms();
+                m.unsaved.objects.insert(id);
+            }
+        })
     }
 
     pub fn touch_object(&self, id: u64) {
-        let db = self.conn();
-        let _ = db.run("UPDATE objects SET used_at = ?1 WHERE id = ?2", params![now_ms(), id as i64]);
+        self.change(|m, _| {
+            if let Some(o) = m.objects.get_mut(&id) {
+                o.used_at = now_ms();
+                m.unsaved.objects.insert(id);
+            }
+        })
     }
 
     pub fn is_frozen(&self, id: u64) -> bool {
-        self.frozen.lock().unwrap().contains_key(&id)
-    }
-
-    /// Whether an object is open by the FUSE layer.
-    pub fn is_open(&self, id: u64) -> bool {
-        self.open.lock().unwrap().contains_key(&id)
+        self.mem().frozen.contains_key(&id)
     }
 
     pub fn pin(&self, id: u64) {
-        *self.open.lock().unwrap().entry(id).or_insert(0) += 1;
+        *self.mem().open.entry(id).or_insert(0) += 1;
     }
 
     pub fn unpin(&self, id: u64) {
-        let now_unused = {
-            let mut open = self.open.lock().unwrap();
-            match open.get_mut(&id) {
-                Some(n) if *n > 1 => {
-                    *n -= 1;
-                    false
-                }
+        self.change(|m, unlink| {
+            match m.open.get_mut(&id) {
+                Some(n) if *n > 1 => *n -= 1,
                 Some(_) => {
-                    open.remove(&id);
-                    true
+                    m.open.remove(&id);
+                    m.release_object(id, unlink);
                 }
-                None => false,
+                None => {}
             }
-        };
-        if now_unused {
-            self.release_object(id);
-        }
+        })
     }
 
     /// Delete an object if nothing refers to it any more.
     pub fn release_object(&self, id: u64) {
-        if self.is_frozen(id) || self.is_open(id) {
-            return; // the usual answer, without taking the lock
-        }
-        self.write(|tx| tx.release_object(id))
-    }
-
-    /// Delete objects (and object files) nothing refers to, e.g. after a crash.
-    fn collect_garbage(&self) -> Result<()> {
-        let db = self.conn();
-        db.run(
-            "DELETE FROM objects WHERE id NOT IN (SELECT object FROM nodes WHERE object IS NOT NULL)
-                                   AND id NOT IN (SELECT object FROM queue WHERE object IS NOT NULL)",
-            [],
-        )?;
-        db.run("DELETE FROM partial WHERE object NOT IN (SELECT id FROM objects)", [])?;
-        let known: std::collections::HashSet<u64> = db
-            .prepare("SELECT id FROM objects")?
-            .query_map([], |r| r.get::<_, i64>(0))?
-            .filter_map(|r| r.ok().map(|id| id as u64))
-            .collect();
-        drop(db);
-        for entry in fs::read_dir(&self.objects)? {
-            let entry = entry?;
-            let id: Option<u64> = entry.file_name().to_str().and_then(|s| s.parse().ok());
-            if !id.is_some_and(|id| known.contains(&id)) {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-        Ok(())
+        self.change(|m, unlink| m.release_object(id, unlink))
     }
 
     /// Drop least recently used clean content until the cache fits its size
-    /// limit. Content with local changes, queued uploads or open files stays.
+    /// limit. Content with local changes, queued uploads or open files stays,
+    /// and so does content used in the last 10 s (an open() may be about to
+    /// pin it: it touches the object first).
     pub fn evict(&self) {
-        let candidates: Vec<(i64, i64)> = {
-            let db = self.conn();
-            let total: i64 = db.row("SELECT COALESCE(SUM(size), 0) FROM objects", [], |r| r.get(0)).unwrap_or(0);
-            if total as u64 <= self.limit {
+        self.write(|tx| {
+            let mut mem = tx.mem.borrow_mut();
+            let total: u64 = mem.objects.values().map(|o| o.size).sum();
+            if total <= self.limit {
                 return;
             }
-            let mut excess = total - self.limit as i64;
-            let rows: Vec<(i64, i64)> = db
-                .prepare(
-                    "SELECT o.id, o.size FROM objects o JOIN nodes n ON n.object = o.id
-                     WHERE n.dirty = 0 AND o.used_at < ?1 ORDER BY o.used_at",
-                )
-                // Not content used in the last 10 s: an open() may be about
-                // to pin it (it touches the object first).
-                .and_then(|mut s| s.query_map([now_ms() - 10_000], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
-                .unwrap_or_default();
-            let mut chosen = Vec::new();
-            for (id, size) in rows {
-                if excess <= 0 {
+            let mut excess = total - self.limit;
+            let cutoff = now_ms() - 10_000;
+            let mut candidates: Vec<(i64, u64, u64)> = mem
+                .objects
+                .iter()
+                .filter(|(id, o)| o.used_at < cutoff && !mem.frozen.contains_key(id) && !mem.open.contains_key(id))
+                .filter(|(id, _)| {
+                    mem.by_object.get(id).is_some_and(|nids| {
+                        nids.iter().any(|nid| mem.by_nid.get(nid).and_then(|p| mem.nodes.get(p)).is_some_and(|n| !n.dirty))
+                    })
+                })
+                .map(|(id, o)| (o.used_at, *id, o.size))
+                .collect();
+            candidates.sort_unstable();
+            let mut unlink = tx.unlink.borrow_mut();
+            for (_, id, size) in candidates {
+                if excess == 0 {
                     break;
                 }
-                if self.is_frozen(id as u64) || self.open.lock().unwrap().contains_key(&(id as u64)) {
-                    continue;
+                let paths: Vec<Vec<u8>> = mem
+                    .by_object
+                    .get(&id)
+                    .map(|nids| nids.iter().filter_map(|nid| mem.by_nid.get(nid).cloned()).collect())
+                    .unwrap_or_default();
+                for path in paths {
+                    if mem.nodes.get(&path).is_some_and(|n| !n.dirty) {
+                        mem.update(&path, |n| n.object = None, &mut unlink);
+                    }
                 }
-                chosen.push((id, size));
-                excess -= size;
-            }
-            chosen
-        };
-        // Check each again, in the transaction: since the candidates were
-        // chosen, a file may have been opened, written or queued.
-        self.write(|tx| {
-            for (id, _) in candidates {
-                let id = id as u64;
-                if self.is_frozen(id) || self.is_open(id) {
-                    continue;
+                if !mem.objects.contains_key(&id) {
+                    excess = excess.saturating_sub(size);
                 }
-                let _ = tx.db.run("UPDATE nodes SET object = NULL WHERE object = ?1 AND dirty = 0", [id as i64]);
-                tx.release_object(id);
             }
-        });
+        })
     }
 
     // ----- the upload queue ------------------------------------------------
 
     pub fn push_op(&self, op: &Op, patch: Option<&Patch>) -> u64 {
-        let object = op.object();
-        if let Some(object) = object {
-            *self.frozen.lock().unwrap().entry(object).or_insert(0) += 1;
-        }
-        let mut db = self.conn();
-        let tx = db.transaction().expect("cannot write to the upload queue");
-        tx.run(
-            "INSERT INTO queue (op, object) VALUES (?1, ?2)",
-            params![proto::encode(op), object.map(|o| o as i64)],
-        )
-        .expect("cannot write to the upload queue");
-        let id = tx.last_insert_rowid();
-        if let Some(patch) = patch {
-            tx.run("INSERT INTO patches (op, patch) VALUES (?1, ?2)", params![id, proto::encode(patch)])
-                .expect("cannot write to the upload queue");
-        }
-        tx.commit().expect("cannot write to the upload queue");
-        id as u64
+        self.change(|m, _| {
+            m.last_op += 1;
+            m.unsaved.counters = true;
+            let id = m.last_op;
+            if let Some(object) = op.object() {
+                *m.frozen.entry(object).or_insert(0) += 1;
+            }
+            m.queue.insert(id, Queued { op: op.clone(), patch: patch.cloned() });
+            m.unsaved.queue.insert(id);
+            id
+        })
     }
 
     /// One queued change.
     pub fn op(&self, id: u64) -> Option<Op> {
-        let db = self.conn();
-        db.row("SELECT op FROM queue WHERE id = ?1", [id as i64], |r| r.get::<_, Vec<u8>>(0))
-            .ok()
-            .and_then(|raw| proto::decode(&raw).ok())
+        self.mem().queue.get(&id).map(|q| q.op.clone())
     }
 
     /// Replace a queued change not yet picked up (merging into it).
     pub fn replace_op(&self, id: u64, op: &Op) {
-        let db = self.conn();
-        let _ = db.run("UPDATE queue SET op = ?2 WHERE id = ?1", params![id as i64, proto::encode(op)]);
+        self.change(|m, _| {
+            if let Some(q) = m.queue.get_mut(&id) {
+                q.op = op.clone();
+                m.unsaved.queue.insert(id);
+            }
+        })
     }
 
     /// The changed parts recorded with a queued upload, if known.
     pub fn patch_of(&self, op: u64) -> Option<Patch> {
-        let db = self.conn();
-        db.row("SELECT patch FROM patches WHERE op = ?1", [op as i64], |r| r.get::<_, Vec<u8>>(0))
-            .optional()
-            .ok()
-            .flatten()
-            .and_then(|p| proto::decode(&p).ok())
+        self.mem().queue.get(&op).and_then(|q| q.patch.clone())
     }
 
     /// Files with local changes that no queued upload covers: written while
     /// open when an earlier mount ended abruptly. (path, nid, object)
     pub fn unsaved_changes(&self) -> Vec<(Vec<u8>, u64, u64)> {
-        let db = self.conn();
-        db.prepare_cached(
-            "SELECT path, nid, object FROM nodes WHERE dirty = 1 AND object IS NOT NULL
-             AND object NOT IN (SELECT object FROM queue WHERE object IS NOT NULL)",
-        )
-        .and_then(|mut s| {
-            s.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64)))?
-                .collect()
-        })
-        .unwrap_or_default()
-    }
-
-    /// Queued changes with id > `after`, oldest first.
-    pub fn ops_after(&self, after: u64, limit: usize) -> Vec<(u64, Op)> {
-        let db = self.conn();
-        let rows: Vec<(i64, Vec<u8>)> = db
-            .prepare_cached("SELECT id, op FROM queue WHERE id > ?1 ORDER BY id LIMIT ?2")
-            .and_then(|mut s| {
-                s.query_map(params![after as i64, limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .unwrap_or_default();
-        rows.into_iter()
-            .filter_map(|(id, raw)| match proto::decode(&raw) {
-                Ok(op) => Some((id as u64, op)),
-                Err(e) => {
-                    // Unreadable: drop it rather than block every later
-                    // sync and unmount waiting on it forever.
-                    say!("moshfs: ERROR: dropping unreadable queued change #{id}: {e}");
-                    let _ = db.run("DELETE FROM queue WHERE id = ?1", [id]);
-                    let _ = db.run("DELETE FROM patches WHERE op = ?1", [id]);
-                    None
-                }
+        let mem = self.mem();
+        mem.nodes
+            .iter()
+            .filter_map(|(p, n)| match n.object {
+                Some(o) if n.dirty && !mem.frozen.contains_key(&o) => Some((p.clone(), n.nid, o)),
+                _ => None,
             })
             .collect()
     }
 
+    /// Queued changes with id > `after`, oldest first.
+    pub fn ops_after(&self, after: u64, limit: usize) -> Vec<(u64, Op)> {
+        self.mem().queue.range(after + 1..).take(limit).map(|(id, q)| (*id, q.op.clone())).collect()
+    }
+
     pub fn queue_len(&self) -> u64 {
-        let db = self.conn();
-        db.row("SELECT COUNT(*) FROM queue", [], |r| r.get::<_, i64>(0)).unwrap_or(0) as u64
+        self.mem().queue.len() as u64
     }
 
     /// The oldest change still queued.
     pub fn first_op_id(&self) -> Option<u64> {
-        first_op_id(&self.conn())
+        self.mem().queue.keys().next().copied()
     }
 
+    /// The newest change still queued (0 if none).
     pub fn last_op_id(&self) -> u64 {
-        let db = self.conn();
-        db.row("SELECT COALESCE(MAX(id), 0) FROM queue", [], |r| r.get::<_, i64>(0)).unwrap_or(0) as u64
+        self.mem().queue.keys().next_back().copied().unwrap_or(0)
     }
 }
 
-thread_local! {
-    /// Whether this thread is inside `Cache::write`. The cache's lock is
-    /// then held, so a direct call into the cache (instead of through the
-    /// Tx) would deadlock: it panics with a message instead.
-    static IN_TX: Cell<bool> = const { Cell::new(false) };
-}
-
-struct InTx;
-
-impl InTx {
-    fn enter() -> InTx {
-        IN_TX.set(true);
-        InTx
-    }
-}
-
-impl Drop for InTx {
+impl Drop for Cache {
     fn drop(&mut self) {
-        IN_TX.set(false);
+        // Save the rest, then stop the saver.
+        self.shared.flush();
+        self.shared.save.lock().unwrap().stop = true;
+        self.shared.saved.notify_all();
+        if let Some(saver) = self.saver.lock().unwrap().take() {
+            let _ = saver.join();
+        }
+        let mut open = OPEN.lock().unwrap();
+        if open.as_ref().is_some_and(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&self.shared))) {
+            *open = None;
+        }
     }
 }
 
-fn read_node(db: &Connection, sql: &str, key: &dyn rusqlite::ToSql) -> Option<(Vec<u8>, Node)> {
-    db.row(sql, [key], node_from_row).optional().ok().flatten().flatten()
+/// Delete objects (and object files) nothing refers to, e.g. after a crash.
+fn collect_garbage(db: &Connection, objects: &Path) -> Result<()> {
+    db.run(
+        "DELETE FROM objects WHERE id NOT IN (SELECT object FROM nodes WHERE object IS NOT NULL)
+                               AND id NOT IN (SELECT object FROM queue WHERE object IS NOT NULL)",
+        [],
+    )?;
+    db.run("DELETE FROM partial WHERE object NOT IN (SELECT id FROM objects)", [])?;
+    let known: HashSet<u64> = db
+        .prepare("SELECT id FROM objects")?
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .filter_map(|r| r.ok().map(|id| id as u64))
+        .collect();
+    for entry in fs::read_dir(objects)? {
+        let entry = entry?;
+        let id: Option<u64> = entry.file_name().to_str().and_then(|s| s.parse().ok());
+        if !id.is_some_and(|id| known.contains(&id)) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
 }
 
-fn first_op_id(db: &Connection) -> Option<u64> {
-    db.row("SELECT MIN(id) FROM queue", [], |r| r.get::<_, Option<i64>>(0)).ok().flatten().map(|v| v as u64)
+/// Read the whole cache into memory.
+fn load(db: &Connection) -> Result<Mem> {
+    let mut mem = Mem::default();
+    let counter = |name: &str| -> i64 {
+        db.row("SELECT value FROM counters WHERE name = ?1", [name], |r| r.get(0)).unwrap_or(0)
+    };
+    let sequence = |table: &str| -> i64 {
+        db.row("SELECT seq FROM sqlite_sequence WHERE name = ?1", [table], |r| r.get(0)).unwrap_or(0)
+    };
+    {
+        let mut stmt = db.prepare("SELECT path, nid, attr, version, fetched_at, listing, object, dirty FROM nodes")?;
+        let rows = stmt.query_map([], node_from_row)?;
+        for row in rows {
+            if let Some((path, node)) = row? {
+                mem.last_nid = mem.last_nid.max(node.nid);
+                mem.insert(path, node);
+            }
+        }
+    }
+    {
+        let mut partial: HashMap<u64, Blocks> = HashMap::new();
+        let mut stmt = db.prepare("SELECT object, blocks FROM partial")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?)))? {
+            let (id, raw) = row?;
+            if let Some(b) = Blocks::decode(&raw) {
+                partial.insert(id, b);
+            }
+        }
+        let mut stmt = db.prepare("SELECT id, size, used_at FROM objects")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))? {
+            let (id, size, used_at) = row?;
+            mem.last_object = mem.last_object.max(id);
+            mem.objects.insert(id, Object { size: size as u64, used_at, blocks: partial.remove(&id) });
+        }
+    }
+    {
+        let mut patches: HashMap<u64, Patch> = HashMap::new();
+        let mut stmt = db.prepare("SELECT op, patch FROM patches")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?)))? {
+            let (id, raw) = row?;
+            if let Ok(p) = proto::decode(&raw) {
+                patches.insert(id, p);
+            }
+        }
+        let mut stmt = db.prepare("SELECT id, op FROM queue ORDER BY id")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?)))? {
+            let (id, raw) = row?;
+            mem.last_op = mem.last_op.max(id);
+            match proto::decode::<Op>(&raw) {
+                Ok(op) => {
+                    if let Some(object) = op.object() {
+                        *mem.frozen.entry(object).or_insert(0) += 1;
+                    }
+                    mem.queue.insert(id, Queued { op, patch: patches.remove(&id) });
+                }
+                Err(e) => {
+                    // Unreadable: drop it rather than block every later
+                    // sync and unmount waiting on it forever.
+                    say!("moshfs: ERROR: dropping unreadable queued change #{id}: {e}");
+                    mem.unsaved.queue.insert(id);
+                }
+            }
+        }
+    }
+    mem.last_nid = mem.last_nid.max(counter("nid") as u64);
+    mem.last_object = mem.last_object.max(counter("object") as u64).max(sequence("objects") as u64);
+    mem.last_op = mem.last_op.max(counter("op") as u64).max(sequence("queue") as u64);
+    // Loading isn't a change (except dropped rows, kept above).
+    mem.unsaved.nodes.clear();
+    Ok(mem)
 }
 
 /// A transaction on the cache (see `Cache::write`).
 pub struct Tx<'a> {
-    db: &'a Connection,
-    cache: &'a Cache,
-    /// Objects deleted; their files go once the transaction is committed.
+    mem: RefCell<MutexGuard<'a, Mem>>,
+    /// Objects deleted; their files go once the lock is released.
     unlink: RefCell<Vec<u64>>,
 }
 
 impl Tx<'_> {
     pub fn get(&self, path: &[u8]) -> Option<Node> {
-        read_node(self.db, NODE_BY_PATH, &path).map(|(_, node)| node)
+        self.mem.borrow().nodes.get(path).cloned()
     }
 
-    /// The node with this nid, and where it is now.
-    pub fn get_by_nid(&self, nid: u64) -> Option<(Vec<u8>, Node)> {
-        if nid == 0 {
-            return None;
-        }
-        read_node(self.db, NODE_BY_NID, &(nid as i64))
+    /// Whether an object is open by the FUSE layer.
+    pub fn is_open(&self, id: u64) -> bool {
+        self.mem.borrow().open.contains_key(&id)
     }
 
     /// Store a node at `path`; returns its nid (assigning one if it had none).
     pub fn put(&self, path: &[u8], node: &Node) -> u64 {
-        let old: Option<(u64, Option<u64>)> = self
-            .db
-            .row("SELECT nid, object FROM nodes WHERE path = ?1", [path], |r| {
-                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Option<i64>>(1)?.map(|o| o as u64)))
-            })
-            .optional()
-            .ok()
-            .flatten();
-        self.store(path, node, old)
-    }
-
-    /// `put`, given what is at `path` now (its nid and object), as read
-    /// earlier in this transaction.
-    fn store(&self, path: &[u8], node: &Node, old: Option<(u64, Option<u64>)>) -> u64 {
-        let db = self.db;
-        let nid = if node.nid != 0 {
-            node.nid
-        } else {
-            // Never reused: a queued change may still name a deleted node.
-            let next: i64 = db
-                .row(
-                    "INSERT INTO counters (name, value) VALUES ('nid', 1)
-                     ON CONFLICT(name) DO UPDATE SET value = value + 1 RETURNING value",
-                    [],
-                    |r| r.get(0),
-                )
-                .expect("cannot allocate a node id");
-            next as u64
-        };
-        let old_object = old.and_then(|(_, o)| o);
-        let attr = proto::encode(&node.attr);
-        let version = node.version.map(|v| proto::encode(&v));
-        let result = if old.is_some_and(|(old_nid, _)| old_nid == nid) {
-            // The usual case: the same node, updated where it is.
-            db.run(
-                "UPDATE nodes SET ino = ?2, attr = ?3, version = ?4, fetched_at = ?5, listing = ?6,
-                                  object = ?7, dirty = ?8 WHERE path = ?1",
-                params![
-                    path,
-                    node.attr.ino as i64,
-                    attr,
-                    version,
-                    node.fetched_at,
-                    node.listing,
-                    node.object.map(|o| o as i64),
-                    node.dirty,
-                ],
-            )
-        } else {
-            // New here: a node moving to a path held by another replaces it.
-            let _ = db.run("DELETE FROM nodes WHERE nid = ?1 AND path != ?2", params![nid as i64, path]);
-            db.run(
-                "INSERT OR REPLACE INTO nodes (path, parent, nid, ino, attr, version, fetched_at, listing, object, dirty)
-                 VALUES (?1, ?2, ?3, ?10, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    path,
-                    parent_of(path),
-                    nid as i64,
-                    attr,
-                    version,
-                    node.fetched_at,
-                    node.listing,
-                    node.object.map(|o| o as i64),
-                    node.dirty,
-                    node.attr.ino as i64,
-                ],
-            )
-        };
-        if let Err(e) = result {
-            say!("moshfs: cache write failed: {e}");
-        }
-        if let Some(old) = old_object {
-            if Some(old) != node.object {
-                self.release_object(old);
-            }
-        }
-        nid
+        self.mem.borrow_mut().put(path, node.clone(), &mut self.unlink.borrow_mut())
     }
 
     /// Read-modify-write every node of server inode `ino` (all names of a
@@ -921,44 +1241,28 @@ impl Tx<'_> {
         if ino == 0 {
             return;
         }
-        let paths: Vec<Vec<u8>> = self
-            .db
-            .prepare_cached("SELECT path FROM nodes WHERE ino = ?1 AND nid != ?2")
-            .and_then(|mut s| s.query_map(params![ino as i64, except as i64], |r| r.get(0))?.collect())
+        let mut mem = self.mem.borrow_mut();
+        let paths: Vec<Vec<u8>> = mem
+            .by_ino
+            .get(&ino)
+            .map(|nids| nids.iter().filter(|&&n| n != except).filter_map(|n| mem.by_nid.get(n).cloned()).collect())
             .unwrap_or_default();
+        let mut unlink = self.unlink.borrow_mut();
         for path in paths {
-            if let Some(mut node) = self.get(&path) {
-                let old = Some((node.nid, node.object));
-                f(&mut node);
-                self.store(&path, &node, old);
-            }
+            mem.update(&path, &f, &mut unlink);
         }
     }
 
     /// Read-modify-write the node with this nid, wherever it is now.
     pub fn update_by_nid(&self, nid: u64, f: impl FnOnce(&mut Node)) -> bool {
-        match self.get_by_nid(nid) {
-            Some((path, mut node)) => {
-                let old = Some((node.nid, node.object));
-                f(&mut node);
-                self.store(&path, &node, old);
-                true
-            }
-            None => false,
-        }
+        let mut mem = self.mem.borrow_mut();
+        let Some(path) = mem.by_nid.get(&nid).cloned() else { return false };
+        mem.update(&path, f, &mut self.unlink.borrow_mut())
     }
 
     /// Read-modify-write one node; returns false if it isn't cached.
     pub fn update(&self, path: &[u8], f: impl FnOnce(&mut Node)) -> bool {
-        match self.get(path) {
-            Some(mut node) => {
-                let old = Some((node.nid, node.object));
-                f(&mut node);
-                self.store(path, &node, old);
-                true
-            }
-            None => false,
-        }
+        self.mem.borrow_mut().update(path, f, &mut self.unlink.borrow_mut())
     }
 
     /// Like `update`, but also for a path not cached yet: `f` gets the node
@@ -966,10 +1270,9 @@ impl Tx<'_> {
     /// the node as stored.
     pub fn modify(&self, path: &[u8], f: impl FnOnce(Option<Node>) -> Option<Node>) -> Option<Node> {
         let current = self.get(path);
-        let old = current.as_ref().map(|n| (n.nid, n.object));
         match f(current.clone()) {
             Some(mut node) => {
-                node.nid = self.store(path, &node, old);
+                node.nid = self.put(path, &node);
                 Some(node)
             }
             None => current,
@@ -978,66 +1281,78 @@ impl Tx<'_> {
 
     /// Forget `path` and everything below it.
     pub fn remove_tree(&self, path: &[u8]) {
-        for object in delete_rows(self.db, path) {
-            self.release_object(object);
+        let mut mem = self.mem.borrow_mut();
+        let mut unlink = self.unlink.borrow_mut();
+        let mut objects = Vec::new();
+        for p in mem.subtree(path) {
+            if let Some(object) = mem.remove(&p).and_then(|n| n.object) {
+                objects.push(object);
+            }
+        }
+        for object in objects {
+            mem.release_object(object, &mut unlink);
         }
     }
 
     /// Move `from` and everything below it to `to`, replacing what was there.
     pub fn rename_tree(&self, from: &[u8], to: &[u8]) {
-        let replaced = delete_rows(self.db, to);
-        move_rows(self.db, from, to);
-        for object in replaced {
-            self.release_object(object);
+        if from == to {
+            return;
+        }
+        self.remove_tree(to);
+        let mut mem = self.mem.borrow_mut();
+        for old in mem.subtree(from) {
+            if let Some(node) = mem.remove(&old) {
+                let mut new = to.to_vec();
+                new.extend_from_slice(&old[from.len()..]);
+                mem.insert(new, node);
+            }
         }
     }
 
     /// Swap two subtrees (RENAME_EXCHANGE).
     pub fn exchange_trees(&self, a: &[u8], b: &[u8]) {
-        // Paths never contain NUL, so this can't collide with a real one.
-        let parking = b"\0moshfs-exchange".to_vec();
-        move_rows(self.db, a, &parking);
-        move_rows(self.db, b, a);
-        move_rows(self.db, &parking, b);
+        if a == b {
+            return;
+        }
+        let mut mem = self.mem.borrow_mut();
+        let take = |mem: &mut Mem, root: &[u8]| -> Vec<(Vec<u8>, Node)> {
+            mem.subtree(root)
+                .into_iter()
+                .filter_map(|p| mem.remove(&p).map(|n| (p[root.len()..].to_vec(), n)))
+                .collect()
+        };
+        let (under_a, under_b) = (take(&mut mem, a), take(&mut mem, b));
+        for (rest, node) in under_a {
+            mem.insert([b, rest.as_slice()].concat(), node);
+        }
+        for (rest, node) in under_b {
+            mem.insert([a, rest.as_slice()].concat(), node);
+        }
     }
 
     /// Mark a directory's listing incomplete, so the next readdir asks the server.
     pub fn invalidate_listing(&self, path: &[u8]) {
-        let _ = self.db.run("UPDATE nodes SET listing = 0, fetched_at = 0 WHERE path = ?1", [path]);
-    }
-
-    /// Delete an object if nothing refers to it any more (its file goes
-    /// after the commit).
-    pub fn release_object(&self, id: u64) {
-        if self.cache.is_frozen(id) || self.cache.is_open(id) {
-            return;
-        }
-        let used: bool = self
-            .db
-            .row("SELECT EXISTS(SELECT 1 FROM nodes WHERE object = ?1)", [id as i64], |r| r.get(0))
-            .unwrap_or(true);
-        if !used {
-            let _ = self.db.run("DELETE FROM objects WHERE id = ?1", [id as i64]);
-            let _ = self.db.run("DELETE FROM partial WHERE object = ?1", [id as i64]);
-            self.unlink.borrow_mut().push(id);
-        }
+        self.update(path, |n| {
+            n.listing = false;
+            n.fetched_at = 0;
+        });
     }
 
     /// A queued change is done: drop it (and its object, unless still used).
     pub fn remove_op(&self, id: u64, op: &Op) {
-        let _ = self.db.run("DELETE FROM queue WHERE id = ?1", [id as i64]);
-        let _ = self.db.run("DELETE FROM patches WHERE op = ?1", [id as i64]);
+        let mut mem = self.mem.borrow_mut();
+        if mem.queue.remove(&id).is_some() {
+            mem.unsaved.queue.insert(id);
+        }
         if let Some(object) = op.object() {
-            {
-                let mut frozen = self.cache.frozen.lock().unwrap();
-                if let Some(n) = frozen.get_mut(&object) {
-                    *n -= 1;
-                    if *n == 0 {
-                        frozen.remove(&object);
-                    }
+            if let Some(n) = mem.frozen.get_mut(&object) {
+                *n -= 1;
+                if *n == 0 {
+                    mem.frozen.remove(&object);
                 }
             }
-            self.release_object(object);
+            mem.release_object(object, &mut self.unlink.borrow_mut());
         }
     }
 }
@@ -1169,6 +1484,70 @@ mod tests {
         c.set_blocks(id, Some(&b));
         assert!(c.blocks(id).is_none(), "complete objects aren't listed");
         assert!(c.blocks(c.new_partial_object(0).unwrap().0).is_none(), "an empty file is complete");
+        drop(c);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn everything_survives_reopening() {
+        let (c, dir) = temp_cache();
+        let mut file = node();
+        file.attr.ino = 7;
+        file.dirty = true;
+        let (object, _) = c.new_partial_object(BLOCK * 2).unwrap();
+        let mut blocks = c.blocks(object).unwrap();
+        blocks.set(1);
+        c.set_blocks(object, Some(&blocks));
+        file.object = Some(object);
+        let nid = c.put(b"d/f", &file);
+        c.put(b"d", &node());
+        let patch = Patch { truncate_to: None, ranges: vec![(0, 10)], final_len: 10 };
+        let qid = c.push_op(&Op::Store { path: b"d/f".to_vec(), object, node: nid }, Some(&patch));
+        drop(c);
+
+        let c = Cache::open(&dir, 1 << 30).unwrap();
+        let (path, n) = c.get_by_nid(nid).expect("node by nid");
+        assert_eq!(path, b"d/f".to_vec());
+        assert!(n.dirty && n.object == Some(object) && n.attr.ino == 7);
+        let names: Vec<Vec<u8>> = c.children(b"d").into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec![b"f".to_vec()]);
+        assert_eq!(c.blocks(object), Some(blocks));
+        assert_eq!(c.patch_of(qid), Some(patch));
+        assert!(c.is_frozen(object));
+        assert!(c.unsaved_changes().is_empty(), "the queued upload covers it");
+        let again = c.put(b"d/g", &node());
+        assert!(again > nid, "ids continue after reopening");
+        drop(c);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exchange_swaps_subtrees_and_indexes() {
+        let (c, dir) = temp_cache();
+        let a = c.put(b"a", &node());
+        let ax = c.put(b"a/x", &node());
+        let b = c.put(b"b", &node());
+        c.exchange_trees(b"a", b"b");
+        assert_eq!(c.get_by_nid(a).map(|(p, _)| p), Some(b"b".to_vec()));
+        assert_eq!(c.get_by_nid(ax).map(|(p, _)| p), Some(b"b/x".to_vec()));
+        assert_eq!(c.get_by_nid(b).map(|(p, _)| p), Some(b"a".to_vec()));
+        assert!(c.children(b"a").is_empty());
+        assert_eq!(c.children(b"b").len(), 1);
+        drop(c);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn replaced_content_is_released() {
+        let (c, dir) = temp_cache();
+        let (old, _) = c.new_object().unwrap();
+        let mut n = node();
+        n.object = Some(old);
+        c.put(b"f", &n);
+        let (new, _) = c.new_object().unwrap();
+        c.update(b"f", |n| n.object = Some(new));
+        assert!(!c.object_path(old).exists(), "the old content is no longer used");
+        assert!(c.object_path(new).exists());
         drop(c);
         let _ = fs::remove_dir_all(dir);
     }

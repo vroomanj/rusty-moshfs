@@ -137,6 +137,7 @@ pub fn mount(args: MountArgs) -> Result<()> {
                     PHASE_STARTING => {
                         say!("moshfs: interrupted before the mount was ready; stopping");
                         session.shutdown().await;
+                        crate::cache::save_before_exit();
                         std::process::exit(130);
                     }
                     PHASE_MOUNTED if !unmounting => {
@@ -151,6 +152,7 @@ pub fn mount(args: MountArgs) -> Result<()> {
                     }
                     _ => {
                         say!("moshfs: exiting now; queued changes stay in the cache for the next mount");
+                        crate::cache::save_before_exit();
                         std::process::exit(1);
                     }
                 }

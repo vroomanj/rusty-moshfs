@@ -255,15 +255,15 @@ impl Cached {
         if pending && self.cache.get(path).is_none() {
             return None;
         }
-        self.cache
-            .modify(path, |current| match current {
+        self.cache.write(|tx| {
+            tx.modify(path, |current| match current {
                 // Keep the local state: changes on their way to the server,
                 // or content open right now. An open file's cached content
                 // and the version it came from must stay together (until the
                 // last local close), or its next upload would claim to be
                 // based on a version it never saw, and be merged into it
                 // instead of being caught as a conflict.
-                Some(node) if node.dirty || pending || node.object.is_some_and(|o| self.cache.is_open(o)) => None,
+                Some(node) if node.dirty || pending || node.object.is_some_and(|o| tx.is_open(o)) => None,
                 Some(mut node) => {
                     if !node.version.is_some_and(|v| v.same_content(&attr.version())) {
                         node.object = None; // the content changed: refetch on open
@@ -288,6 +288,7 @@ impl Cached {
                     dirty: false,
                 }),
             })
+        })
     }
 
     /// Attributes as programs should see them: for content changed locally,
@@ -1078,6 +1079,13 @@ impl Cached {
     /// before it).
     pub async fn fsync(&self, obj: Option<&Obj>, path: Option<&[u8]>) -> Result<(), i32> {
         let id = obj.and_then(|o| self.snapshot(o, path));
+        // First on this disk, like a local file system: the cache saves its
+        // changes a few milliseconds late, so a crash of moshfs could lose
+        // the last of them; after fsync it can't.
+        let cache = self.cache.clone();
+        if !tokio::task::spawn_blocking(move || cache.flush()).await.unwrap_or(false) {
+            return Err(libc::EIO);
+        }
         let trace = std::env::var_os("MOSHFS_TEST_TRACE").is_some();
         if trace {
             say!("moshfs: [trace] {:.3} fsync waits for {id:?}", now_ms() as f64 / 1000.0);
