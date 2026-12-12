@@ -449,6 +449,18 @@ sleep 4 # past --attr-timeout: neither the kernel nor the cache may still say "m
 check "  ...and shows up once the server has it" [ "$(cat "$M/appears-later" 2>/dev/null)" = hello ]
 unmount_fs
 
+echo "== a file added on the server to a folder this client just changed"
+mount_fs shared-dir
+mkdir "$E/both"
+ls "$M/both" >/dev/null
+echo mine >"$M/both/mine"
+sync "$M"
+echo theirs >"$E/both/theirs"
+sleep 5 # past --attr-timeout
+check "the folder lists the server's new file too" bash -c "ls '$M/both' | grep -qx theirs"
+check "  ...and it reads" [ "$(cat "$M/both/theirs" 2>/dev/null)" = theirs ]
+unmount_fs
+
 echo "== renaming one name of a file onto another"
 mount_fs hardlinks
 echo shared >"$M/hl1"

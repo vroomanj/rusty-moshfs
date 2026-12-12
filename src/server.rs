@@ -381,9 +381,9 @@ fn run_ordered(state: &State) {
 }
 
 fn encode_reply(response: &Response) -> Vec<u8> {
-    proto::try_encode(response).unwrap_or_else(|_| {
+    proto::to_wire(response).unwrap_or_else(|_| {
         log!("reply too big to send; answering EFBIG");
-        proto::encode(&Response::Err(libc::EFBIG))
+        proto::to_wire(&Response::Err(libc::EFBIG)).expect("a small reply")
     })
 }
 
@@ -398,7 +398,7 @@ async fn handle_stream(
     mut recv: quinn::RecvStream,
 ) {
     let call: Call = match recv.read_to_end(proto::MAX_MESSAGE).await {
-        Ok(bytes) => match proto::decode(&bytes) {
+        Ok(bytes) => match proto::from_wire(&bytes) {
             Ok(call) => call,
             Err(e) => {
                 log!("bad request: {e}");
@@ -409,7 +409,7 @@ async fn handle_stream(
     };
 
     if matches!(call.request, Request::Shutdown) {
-        let _ = send.write_all(&proto::encode(&Response::Ok)).await;
+        let _ = send.write_all(&encode_reply(&Response::Ok)).await;
         let _ = send.finish();
         let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
         state.shutdown.notify_one();
@@ -431,7 +431,7 @@ async fn handle_stream(
             };
             let reply = match slot.wait_for(Option::is_some).await {
                 Ok(reply) => reply.clone().expect("checked by wait_for"),
-                Err(_) => Arc::new(proto::encode(&Response::Err(libc::EIO))),
+                Err(_) => Arc::new(encode_reply(&Response::Err(libc::EIO))),
             };
             if let Some(n) = state.drop_reply_every {
                 if state.sequenced_replies.fetch_add(1, Ordering::SeqCst) % n == n - 1 {

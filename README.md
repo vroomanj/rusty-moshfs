@@ -180,6 +180,11 @@ How it gets there:
   saved once, and a change uploaded within a few milliseconds of being made
   never reaches the disk at all. Memory use grows with the number of cached
   items (a few hundred bytes each).
+- Requests and replies of 512 bytes or more are compressed with zstd
+  (level 1) when that makes them noticeably smaller: text and source code
+  shrink 2.5-3.5x (more when files repeat), at several hundred MB/s.
+  Already-compressed data (photos, video, archives) goes as it is, after a
+  quick check. Decompression never produces more than a message may hold.
 - Both ends ask for 8 MiB UDP socket buffers. Linux's default limit is
   208 KiB (about 90 packets): a burst bigger than that is dropped, and QUIC
   slows down on any loss. The client says so when it gets less than 2 MiB;
@@ -199,11 +204,29 @@ the server by checksum):
 | read a 50 MB file | 2.9 s (17 MB/s) | 7.7 s | 4.3–5.3 s |
 | 4 KB from a 50 MB file | 0.05 s (0.12 s first) | 0.06 s | 0.06 s |
 | write a 50 MB file, then sync | 10.7 s | 11.7 s | 10.6 s |
-| `cp -a` of 776 files (9 MB), then sync | 2.4 s | 216 s | 287 s |
+| `cp -a` of 776 files (9 MB), then sync | 1.5 s | 216 s | 287 s |
 | append to 200 files, then sync | 0.19 s | 11.6 s | 10.9 s |
 
-Uploads are limited by the link. The first read on a new connection takes a
-few extra round trips while QUIC's congestion window grows (slow start).
+(The 50 MB file is random data, which doesn't compress. 20 MB of text went
+up in 0.6-1.3 s instead of 4.3-5.0 s, and came down in 0.4 s instead of
+1.4-1.9 s.)
+
+Over a LAN (Wi-Fi, 3.7 ms round trip, 11 MB/s each way by SSH):
+
+| | moshfs (cache) | sshfs |
+|---|---|---|
+| create 200 files, then sync | 0.34 s | 1.85 s |
+| read 200 small files | 0.04 s | 0.94 s |
+| read them again | 0.01 s | 0.96 s |
+| read a 50 MB file | 2.4 s (21 MB/s) | 4.6 s |
+| write a 50 MB file, then sync | 3.2-5.0 s | 5.7 s |
+| write 50 MB of text, then sync | 0.6 s | |
+| `cp -a` of 776 files (9 MB), then sync | 0.6 s | 42.3 s |
+| append to 200 files, then sync | 0.08 s | 1.70 s |
+
+Uploads of incompressible data are limited by the link. The first read on
+a new connection takes a few extra round trips while QUIC's congestion
+window grows (slow start).
 
 ## Crypto
 

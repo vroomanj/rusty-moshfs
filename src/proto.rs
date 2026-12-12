@@ -18,8 +18,8 @@
 use bincode::Options;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 6;
-pub const ALPN: &[u8] = b"moshfs/6";
+pub const PROTOCOL_VERSION: u32 = 7;
+pub const ALPN: &[u8] = b"moshfs/7";
 /// Upper bound on any encoded message.
 pub const MAX_MESSAGE: usize = 16 << 20;
 /// Upper bound on the data returned by one Read.
@@ -320,16 +320,74 @@ fn options() -> impl Options {
     bincode::DefaultOptions::new().with_limit(MAX_MESSAGE as u64)
 }
 
-pub fn try_encode<T: Serialize>(value: &T) -> anyhow::Result<Vec<u8>> {
-    Ok(options().serialize(value)?)
-}
-
 pub fn encode<T: Serialize>(value: &T) -> Vec<u8> {
     options().serialize(value).expect("message exceeds MAX_MESSAGE")
 }
 
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
     Ok(options().deserialize(bytes)?)
+}
+
+/// On the wire, requests and replies are one byte saying how the rest is
+/// packed, then their encoding: as is, or compressed with zstd.
+const WIRE_PLAIN: u8 = 0;
+const WIRE_ZSTD: u8 = 1;
+/// Shorter messages aren't worth compressing.
+const COMPRESS_FROM: usize = 512;
+/// zstd's fastest regular level: text and source code shrink 2.5-3.5x at
+/// several hundred MB/s; higher levels gain a few percent for much more time.
+const ZSTD_LEVEL: i32 = 1;
+
+thread_local! {
+    // Kept per thread: setting one up costs more than compressing a small
+    // message.
+    static COMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> = const { std::cell::RefCell::new(None) };
+    static DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A message as sent: compressed if that makes it noticeably smaller (so
+/// not photos, archives and other already-compressed data).
+pub fn to_wire<T: Serialize>(value: &T) -> anyhow::Result<Vec<u8>> {
+    let mut out = vec![WIRE_PLAIN];
+    options().serialize_into(&mut out, value)?;
+    let raw = &out[1..];
+    if raw.len() >= COMPRESS_FROM {
+        let packed = COMPRESSOR.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.is_none() {
+                *c = zstd::bulk::Compressor::new(ZSTD_LEVEL).ok();
+            }
+            c.as_mut()?.compress(raw).ok()
+        });
+        if let Some(packed) = packed.filter(|p| p.len() + raw.len() / 32 < raw.len()) {
+            let mut compressed = Vec::with_capacity(1 + packed.len());
+            compressed.push(WIRE_ZSTD);
+            compressed.extend_from_slice(&packed);
+            return Ok(compressed);
+        }
+    }
+    Ok(out)
+}
+
+/// A message as received (see `to_wire`).
+pub fn from_wire<T: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
+    match bytes.split_first() {
+        Some((&WIRE_PLAIN, raw)) => decode(raw),
+        Some((&WIRE_ZSTD, packed)) => {
+            // Never more than a message may be: the frame records its size,
+            // and anything claiming more is refused before allocating.
+            let raw = DECOMPRESSOR.with(|d| -> anyhow::Result<Vec<u8>> {
+                let mut d = d.borrow_mut();
+                if d.is_none() {
+                    *d = Some(zstd::bulk::Decompressor::new()?);
+                }
+                Ok(d.as_mut().expect("just set").decompress(packed, MAX_MESSAGE)?)
+            })?;
+            decode(&raw)
+        }
+        Some((other, _)) => anyhow::bail!("unknown message packing {other}"),
+        None => anyhow::bail!("empty message"),
+    }
 }
 
 /// The name for a conflict copy of `name`, e.g. "report.txt" ->
@@ -356,6 +414,8 @@ pub fn conflict_name(name: &[u8], client: &str, n: u32) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// Byte buffers are marked serde_bytes (encoded as one block instead of
     /// byte by byte); bincode must still write exactly the same bytes, so
     /// the wire format is unchanged.
@@ -378,6 +438,37 @@ mod tests {
             super::encode(&Plain { data: data.clone(), inline: inline.clone() }),
             super::encode(&Marked { data, inline })
         );
+    }
+
+    #[test]
+    fn wire_compresses_only_what_shrinks() {
+        let text = Response::Data(b"the quick brown fox jumps over the lazy dog. ".repeat(200));
+        let wire = to_wire(&text).unwrap();
+        assert_eq!(wire[0], WIRE_ZSTD);
+        assert!(wire.len() < encode(&text).len() / 4);
+        assert!(matches!(from_wire(&wire).unwrap(), Response::Data(d) if d == b"the quick brown fox jumps over the lazy dog. ".repeat(200)));
+
+        let noise: Vec<u8> = (0..100_000).map(|_| rand::random::<u8>()).collect();
+        let random = Response::Data(noise.clone());
+        let wire = to_wire(&random).unwrap();
+        assert_eq!(wire[0], WIRE_PLAIN, "incompressible data goes as is");
+        assert!(matches!(from_wire(&wire).unwrap(), Response::Data(d) if d == noise));
+
+        let small = Response::Ok;
+        assert_eq!(to_wire(&small).unwrap()[0], WIRE_PLAIN);
+        assert!(matches!(from_wire(&to_wire(&small).unwrap()).unwrap(), Response::Ok));
+    }
+
+    #[test]
+    fn wire_refuses_bad_input() {
+        assert!(from_wire::<Response>(&[]).is_err());
+        assert!(from_wire::<Response>(&[7, 1, 2, 3]).is_err());
+        assert!(from_wire::<Response>(&[WIRE_ZSTD, 1, 2, 3]).is_err());
+        // A frame that would expand past MAX_MESSAGE is refused.
+        let bomb = zstd::bulk::compress(&vec![0u8; MAX_MESSAGE + 1], 1).unwrap();
+        let mut wire = vec![WIRE_ZSTD];
+        wire.extend_from_slice(&bomb);
+        assert!(from_wire::<Response>(&wire).is_err());
     }
 
     #[test]

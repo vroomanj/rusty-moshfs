@@ -267,11 +267,10 @@ impl Cached {
                 Some(mut node) => {
                     if !node.version.is_some_and(|v| v.same_content(&attr.version())) {
                         node.object = None; // the content changed: refetch on open
-                        // A directory changed by our own creates and deletes
-                        // still has a correct listing in the cache.
-                        if attr.kind != Kind::Dir || !self.up.take_own_dir_change(path) {
-                            node.listing = false;
-                        }
+                        // A directory changed: read its entries again. Even
+                        // if we just made changes in it ourselves, someone
+                        // else may have too, and there's no telling which.
+                        node.listing = false;
                     }
                     node.version = Some(attr.version());
                     node.attr = attr;

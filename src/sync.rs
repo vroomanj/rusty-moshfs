@@ -93,9 +93,6 @@ pub struct Uploader {
     /// doesn't hold up unrelated changes behind it. Related changes are
     /// never in flight together, so they still get increasing numbers.
     next_order: AtomicU64,
-    /// Directories whose entries our own applied changes modified; see
-    /// `take_own_dir_change`.
-    own_dir_changes: Mutex<HashSet<Vec<u8>>>,
     /// The latest server version seen for each node, including nodes since
     /// deleted locally, whose queued delete still needs it.
     versions: Mutex<HashMap<u64, Version>>,
@@ -164,7 +161,6 @@ impl Uploader {
                 complete: queued.len() <= UNLOADED_MAX,
                 ops: if queued.len() <= UNLOADED_MAX { queued.into_iter().collect() } else { VecDeque::new() },
             }),
-            own_dir_changes: Mutex::new(HashSet::new()),
             versions: Mutex::new(HashMap::new()),
             redirects: Mutex::new(Vec::new()),
             resync: Mutex::new(HashSet::new()),
@@ -316,11 +312,6 @@ impl Uploader {
                 None => return false,
             }
         }
-    }
-
-    /// Whether our own changes modified this directory since last asked.
-    pub fn take_own_dir_change(&self, dir: &[u8]) -> bool {
-        self.own_dir_changes.lock().unwrap().remove(dir)
     }
 
     /// Whether a queued change concerns `path` or a directory above it (in
@@ -1049,14 +1040,6 @@ impl Uploader {
         let Op::Request { request, node, other } = op else { return };
         let (node, other) = (*node, *other);
         let now = now_ms();
-        {
-            let mut own = self.own_dir_changes.lock().unwrap();
-            for p in op.paths() {
-                if let Some(parent) = parent_of(&p) {
-                    own.insert(parent);
-                }
-            }
-        }
         let attr = match response {
             Response::Attr(a) => Some(a),
             _ => None,

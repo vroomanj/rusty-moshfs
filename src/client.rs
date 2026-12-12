@@ -477,7 +477,7 @@ impl Rpc {
         loop {
             let conn = self.connection(deadline, order.is_some()).await?;
             call.ack_below = self.seqs.ack_below();
-            let bytes = proto::encode(&call);
+            let bytes = proto::to_wire(&call).expect("request exceeds MAX_MESSAGE");
             if std::env::var_os("MOSHFS_TEST_TRACE").is_some() {
                 let name = format!("{:?}", call.request);
                 let name: String = name.chars().take_while(|c| c.is_alphanumeric()).collect();
@@ -515,7 +515,7 @@ impl Rpc {
         let conn = self.link.borrow().conn.clone();
         if let Some(conn) = conn.filter(|c| c.close_reason().is_none()) {
             let call = Call { seq: None, order: None, ack_below: self.seqs.ack_below(), request: Request::Shutdown };
-            let bytes = proto::encode(&call);
+            let bytes = proto::to_wire(&call).expect("request exceeds MAX_MESSAGE");
             let _ = timeout(Duration::from_secs(2), call_once(&conn, &bytes)).await;
             conn.close(0u32.into(), b"unmounted");
         }
@@ -667,7 +667,7 @@ async fn call_once(conn: &quinn::Connection, bytes: &[u8]) -> Result<Response, C
         quinn::ReadToEndError::TooLong => CallError::Protocol("response too long".into()),
         quinn::ReadToEndError::Read(_) => CallError::Transport,
     })?;
-    proto::decode(&reply).map_err(|e| CallError::Protocol(e.to_string()))
+    proto::from_wire(&reply).map_err(|e| CallError::Protocol(e.to_string()))
 }
 
 fn unspecified(addr: &SocketAddr) -> SocketAddr {
