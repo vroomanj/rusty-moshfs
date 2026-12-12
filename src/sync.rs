@@ -397,6 +397,7 @@ impl Uploader {
     async fn run(self: Arc<Self>, _start: u64) {
         let mut inflight = FuturesUnordered::new();
         let mut inflight_paths: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+        let mut in_flight = Blocked::default();
         let mut held: Vec<(u64, Op, Vec<Vec<u8>>)> = Vec::new();
         loop {
             // Only look at the queue if something was added since.
@@ -430,24 +431,22 @@ impl Uploader {
             // Dispatch in queue order, skipping changes related to one in
             // flight or to an earlier skipped one (which keeps related
             // changes in order).
-            let mut blocked = Blocked::default();
-            for p in inflight_paths.values().flatten() {
-                blocked.add(p);
-            }
+            // (`in_flight` is kept up to date as changes start and finish;
+            // only the skipped ones are gathered anew in each pass.)
+            let mut skipped = Blocked::default();
             let mut i = 0;
             while i < held.len() && inflight.len() < self.window {
-                let paths = held[i].2.clone();
-                if paths.iter().any(|p| blocked.relates(p)) {
-                    for p in &paths {
-                        blocked.add(p);
+                if held[i].2.iter().any(|p| in_flight.relates(p) || skipped.relates(p)) {
+                    for p in &held[i].2 {
+                        skipped.add(p);
                     }
                     i += 1;
                     continue;
                 }
-                let (id, op, _) = held.remove(i);
+                let (id, op, paths) = held.remove(i);
                 // Later changes in this same pass must wait for this one too.
                 for p in &paths {
-                    blocked.add(p);
+                    in_flight.add(p);
                 }
                 inflight_paths.insert(id, paths);
                 let prepared = self.prepare(&op);
@@ -469,7 +468,9 @@ impl Uploader {
                         }
                     }
                     for (id, ..) in &batch {
-                        inflight_paths.remove(id);
+                        for p in inflight_paths.remove(id).into_iter().flatten() {
+                            in_flight.remove(&p);
+                        }
                     }
                     self.finish_batch(batch);
                 }
@@ -1220,23 +1221,53 @@ fn move_prefix(path: &[u8], from: &[u8], to: &[u8]) -> Option<Vec<u8>> {
 
 /// Paths of changes in flight or held back, for "is this related?" checks
 /// in time proportional to a path's depth rather than to their number.
+/// Paths can be added more than once, and removed as often.
 #[derive(Default)]
 struct Blocked {
-    /// The paths themselves.
-    exact: HashSet<Vec<u8>>,
-    /// Every directory above them.
-    above: HashSet<Vec<u8>>,
+    /// The paths themselves, with how often each was added.
+    exact: HashMap<Vec<u8>, usize>,
+    /// Every directory above them, with how many distinct paths are below.
+    above: HashMap<Vec<u8>, usize>,
 }
 
 impl Blocked {
     fn add(&mut self, path: &[u8]) {
-        if !self.exact.insert(path.to_vec()) {
+        if let Some(n) = self.exact.get_mut(path) {
+            *n += 1;
             return;
+        }
+        self.exact.insert(path.to_vec(), 1);
+        let mut p = path;
+        while let Some(parent) = parent_slice(p) {
+            match self.above.get_mut(parent) {
+                Some(n) => *n += 1,
+                None => {
+                    self.above.insert(parent.to_vec(), 1);
+                }
+            }
+            p = parent;
+        }
+    }
+
+    /// Undo one `add` of `path`.
+    fn remove(&mut self, path: &[u8]) {
+        match self.exact.get_mut(path) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                return;
+            }
+            Some(_) => {
+                self.exact.remove(path);
+            }
+            None => return,
         }
         let mut p = path;
         while let Some(parent) = parent_slice(p) {
-            if !self.above.insert(parent.to_vec()) {
-                break; // its ancestors are in too
+            if let Some(n) = self.above.get_mut(parent) {
+                *n -= 1;
+                if *n == 0 {
+                    self.above.remove(parent);
+                }
             }
             p = parent;
         }
@@ -1244,12 +1275,12 @@ impl Blocked {
 
     /// Whether `path` is one of them, inside one, or contains one.
     fn relates(&self, path: &[u8]) -> bool {
-        if self.exact.contains(path) || self.above.contains(path) {
+        if self.exact.contains_key(path) || self.above.contains_key(path) {
             return true;
         }
         let mut p = path;
         while let Some(parent) = parent_slice(p) {
-            if self.exact.contains(parent) {
+            if self.exact.contains_key(parent) {
                 return true;
             }
             p = parent;
@@ -1308,6 +1339,25 @@ mod tests {
         assert_eq!(move_prefix(b"d/f", b"d", b"e"), Some(b"e/f".to_vec()));
         assert_eq!(move_prefix(b"d", b"d", b"e"), Some(b"e".to_vec()));
         assert_eq!(move_prefix(b"dx/f", b"d", b"e"), None);
+    }
+
+    #[test]
+    fn blocked_set_counts_additions() {
+        use super::{related, Blocked};
+        let paths: [&[u8]; 6] = [b"", b"a", b"a/b", b"a/b/c", b"ab", b"x/y"];
+        let mut set = Blocked::default();
+        set.add(b"a/b");
+        set.add(b"a/b");
+        set.add(b"a/c");
+        set.remove(b"a/b");
+        assert!(set.relates(b"a/b/c"), "still added once");
+        set.remove(b"a/b");
+        for p in paths {
+            assert_eq!(set.relates(p), related(p, b"a/c"), "{:?}", p);
+        }
+        set.remove(b"a/c");
+        assert!(paths.iter().all(|p| !set.relates(p)), "empty again");
+        assert!(set.exact.is_empty() && set.above.is_empty());
     }
 
     #[test]

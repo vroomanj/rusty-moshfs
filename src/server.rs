@@ -174,9 +174,9 @@ struct State {
     sequenced_replies: AtomicU64,
     /// Whether a client has ever connected (authenticated).
     ever_connected: std::sync::atomic::AtomicBool,
-    /// The next `Call::order` allowed to run, and a wake-up for the rest.
-    next_order: Mutex<u64>,
-    order_turn: Notify,
+    /// Ordered requests waiting for their turn; one thread runs them.
+    ordered: Mutex<OrderedQueue>,
+    ordered_ready: std::sync::Condvar,
     /// Partial uploads, one file per upload id (private to this session).
     staging: PathBuf,
     /// The client's host name, for conflict copy names.
@@ -185,6 +185,15 @@ struct State {
 
 /// The encoded reply to a sequenced request; `None` while it is running.
 type Slot = watch::Receiver<Option<Arc<Vec<u8>>>>;
+
+/// Requests that must run in the client's order (`Call::order`): each runs
+/// once every one before it has, one at a time.
+struct OrderedQueue {
+    /// The next order number allowed to run. Only ever moves forward.
+    next: u64,
+    /// Requests that arrived ahead of their turn (or are about to run).
+    waiting: std::collections::BTreeMap<u64, (Request, watch::Sender<Option<Arc<Vec<u8>>>>)>,
+}
 
 /// Replies to state-changing requests, kept until the client acknowledges
 /// receiving them. This is what makes a retry safe: a request seen before is
@@ -229,11 +238,15 @@ async fn serve(
         drop_reply_every,
         sequenced_replies: AtomicU64::new(0),
         ever_connected: std::sync::atomic::AtomicBool::new(false),
-        next_order: Mutex::new(1),
-        order_turn: Notify::new(),
+        ordered: Mutex::new(OrderedQueue { next: 1, waiting: std::collections::BTreeMap::new() }),
+        ordered_ready: std::sync::Condvar::new(),
         staging: staging.clone(),
         client_name: Mutex::new("client".into()),
     });
+    {
+        let state = state.clone();
+        std::thread::Builder::new().name("ordered".into()).spawn(move || run_ordered(&state))?;
+    }
     let idle_exit = Duration::from_secs(idle_exit);
     // A fixed tick: connection attempts (even failed ones) must not keep
     // postponing the idle check.
@@ -346,6 +359,27 @@ async fn authenticate(state: &State, conn: &quinn::Connection) -> Result<()> {
 
 /// Encode a reply; one too big for a message (a directory with hundreds of
 /// thousands of entries) becomes an error reply instead of a panic.
+/// The thread that runs ordered requests: each as soon as every one before
+/// it has run, and the next straight after if it has arrived (no hand-over
+/// between threads per request: they run one after another anyway).
+fn run_ordered(state: &State) {
+    let mut queue = state.ordered.lock().unwrap();
+    loop {
+        let due = queue.waiting.first_key_value().is_some_and(|(&order, _)| order <= queue.next);
+        if !due {
+            queue = state.ordered_ready.wait(queue).unwrap();
+            continue;
+        }
+        let (order, (request, tx)) = queue.waiting.pop_first().expect("checked above");
+        drop(queue);
+        let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.handle(request)))
+            .unwrap_or(Response::Err(libc::EIO));
+        let _ = tx.send(Some(Arc::new(encode_reply(&response))));
+        queue = state.ordered.lock().unwrap();
+        queue.next = queue.next.max(order + 1);
+    }
+}
+
 fn encode_reply(response: &Response) -> Vec<u8> {
     proto::try_encode(response).unwrap_or_else(|_| {
         log!("reply too big to send; answering EFBIG");
@@ -434,41 +468,25 @@ impl State {
         cache.slots.insert(seq, rx.clone());
         drop(cache);
 
-        // Run in its own task so the request completes, and its reply is
-        // recorded, even if the stream that delivered it dies meanwhile.
+        // Either way it runs, and its reply is recorded, even if the stream
+        // that delivered it dies meanwhile.
+        if let Some(order) = order {
+            let mut queue = self.ordered.lock().unwrap();
+            let due = order <= queue.next;
+            queue.waiting.insert(order, (request, tx));
+            if due {
+                self.ordered_ready.notify_one();
+            }
+            return Some(rx);
+        }
         let worker = self.clone();
         tokio::spawn(async move {
-            if let Some(order) = order {
-                worker.wait_for_turn(order).await;
-            }
-            let state = worker.clone();
-            let response = tokio::task::spawn_blocking(move || state.handle(request))
+            let response = tokio::task::spawn_blocking(move || worker.handle(request))
                 .await
                 .unwrap_or(Response::Err(libc::EIO));
-            if let Some(order) = order {
-                {
-                    // Only ever forward.
-                    let mut next = worker.next_order.lock().unwrap();
-                    *next = (*next).max(order + 1);
-                }
-                worker.order_turn.notify_waiters();
-            }
             let _ = tx.send(Some(Arc::new(encode_reply(&response))));
         });
         Some(rx)
-    }
-
-    /// Wait until every ordered request before `order` has run.
-    async fn wait_for_turn(&self, order: u64) {
-        loop {
-            let turn = self.order_turn.notified();
-            tokio::pin!(turn);
-            turn.as_mut().enable(); // register before checking, so no wake-up is missed
-            if *self.next_order.lock().unwrap() >= order {
-                return;
-            }
-            turn.await;
-        }
     }
 
     fn handle(&self, request: Request) -> Response {

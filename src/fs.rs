@@ -66,9 +66,10 @@ impl IdMap {
 #[derive(Default)]
 struct Inodes {
     paths: HashMap<u64, PathBuf>,
-    /// Ordered, so a subtree is one contiguous range (paths order component
-    /// by component: "a" < "a/b" < "a/c" < "ab").
-    inos: std::collections::BTreeMap<PathBuf, u64>,
+    /// Keyed by the path's bytes: comparing those is one memcmp, where
+    /// comparing Paths splits both into components every time. Everything
+    /// below "a" is the range ["a/", "a0") ('0' follows '/').
+    inos: std::collections::BTreeMap<Vec<u8>, u64>,
     /// How many times the kernel was given each inode (it forgets them).
     lookups: HashMap<u64, u64>,
     next: u64,
@@ -78,7 +79,7 @@ impl Inodes {
     fn new() -> Self {
         let mut inodes = Inodes { next: ROOT_INO + 1, ..Default::default() };
         inodes.paths.insert(ROOT_INO, PathBuf::new());
-        inodes.inos.insert(PathBuf::new(), ROOT_INO);
+        inodes.inos.insert(Vec::new(), ROOT_INO);
         inodes
     }
 
@@ -87,13 +88,14 @@ impl Inodes {
     }
 
     fn ino_for(&mut self, path: &Path) -> u64 {
-        if let Some(&ino) = self.inos.get(path) {
+        let key = path.as_os_str().as_bytes();
+        if let Some(&ino) = self.inos.get(key) {
             return ino;
         }
         let ino = self.next;
         self.next += 1;
         self.paths.insert(ino, path.to_path_buf());
-        self.inos.insert(path.to_path_buf(), ino);
+        self.inos.insert(key.to_vec(), ino);
         ino
     }
 
@@ -121,8 +123,9 @@ impl Inodes {
         if left == 0 {
             self.lookups.remove(&ino);
             if let Some(path) = self.paths.remove(&ino) {
-                if self.inos.get(&path) == Some(&ino) {
-                    self.inos.remove(&path);
+                let key = path.as_os_str().as_bytes();
+                if self.inos.get(key) == Some(&ino) {
+                    self.inos.remove(key);
                 }
             }
         }
@@ -130,15 +133,23 @@ impl Inodes {
 
     /// Take `path` and everything below it out of the map.
     fn take_tree(&mut self, path: &Path) -> Vec<(PathBuf, u64)> {
-        let taken: Vec<(PathBuf, u64)> = self
-            .inos
-            .range(path.to_path_buf()..)
-            .take_while(|(p, _)| p.starts_with(path))
-            .map(|(p, &ino)| (p.clone(), ino))
-            .collect();
-        for (p, ino) in &taken {
-            self.inos.remove(p);
-            self.paths.remove(ino);
+        let key = path.as_os_str().as_bytes();
+        let mut keys: Vec<Vec<u8>> = if key.is_empty() {
+            self.inos.keys().cloned().collect()
+        } else {
+            let lo = [key, b"/"].concat();
+            let hi = [key, b"0"].concat();
+            self.inos.range(lo..hi).map(|(k, _)| k.clone()).collect()
+        };
+        if !key.is_empty() && self.inos.contains_key(key) {
+            keys.push(key.to_vec());
+        }
+        let mut taken = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(ino) = self.inos.remove(&k) {
+                self.paths.remove(&ino);
+                taken.push((PathBuf::from(OsString::from_vec(k)), ino));
+            }
         }
         taken
     }
@@ -149,8 +160,8 @@ impl Inodes {
             // Not `to.join("")`: that adds a trailing slash, and the server
             // would then fail to open a file as "config/" with ENOTDIR.
             let new = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
-            self.paths.insert(ino, new.clone());
-            self.inos.insert(new, ino);
+            self.inos.insert(bytes(&new), ino);
+            self.paths.insert(ino, new);
         }
     }
 
@@ -292,6 +303,22 @@ impl MoshFs {
         self.inodes.lock().unwrap().path(ino)
     }
 
+    /// Run a request's work right here on the FUSE thread if it can finish
+    /// without waiting, which with the cache is the usual case, and hand it
+    /// to the runtime only if it has to wait (for the server, say). Handing
+    /// every request over costs a thread wake-up each, often more than the
+    /// work. Not for work that may be slow before its first wait (copying
+    /// a file's content): that would hold up every other request.
+    fn run(&self, work: impl std::future::Future<Output = ()> + Send + 'static) {
+        let _runtime = self.rt.enter();
+        let mut work = Box::pin(work);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        if work.as_mut().poll(&mut cx).is_pending() {
+            // Polled again by the runtime, which registers its own waker.
+            self.rt.spawn(work);
+        }
+    }
+
     fn child(&self, parent: u64, name: &OsStr) -> Option<PathBuf> {
         self.path(parent).map(|p| p.join(name))
     }
@@ -341,11 +368,24 @@ impl MoshFs {
     /// attributes, and reply with a directory entry for `path`.
     fn cached_entry<F>(&self, path: PathBuf, reply: ReplyEntry, change: impl FnOnce(Arc<Cached>, Vec<u8>) -> F + Send + 'static)
     where
-        F: std::future::Future<Output = Result<Attr, i32>> + Send,
+        F: std::future::Future<Output = Result<Attr, i32>> + Send + 'static,
+    {
+        self.cached_entry_with(true, path, reply, change)
+    }
+
+    /// `cached_entry`, on this thread first only if `inline` (see `run`).
+    fn cached_entry_with<F>(
+        &self,
+        inline: bool,
+        path: PathBuf,
+        reply: ReplyEntry,
+        change: impl FnOnce(Arc<Cached>, Vec<u8>) -> F + Send + 'static,
+    ) where
+        F: std::future::Future<Output = Result<Attr, i32>> + Send + 'static,
     {
         self.upload_closed();
         let (c, inodes, idmap) = (self.cached.clone().expect("cache mode"), self.inodes.clone(), self.idmap);
-        self.rt.spawn(async move {
+        let work = async move {
             match change(c, bytes(&path)).await {
                 Ok(a) => {
                     let ino = inodes.lock().unwrap().entry_ino(&path);
@@ -353,7 +393,12 @@ impl MoshFs {
                 }
                 Err(errno) => reply.error(errno),
             }
-        });
+        };
+        if inline {
+            self.run(work);
+        } else {
+            self.rt.spawn(work);
+        }
     }
 
     /// With the cache: run a local change, then `on_success`.
@@ -367,7 +412,7 @@ impl MoshFs {
     {
         self.upload_closed();
         let (c, inodes) = (self.cached.clone().expect("cache mode"), self.inodes.clone());
-        self.rt.spawn(async move {
+        self.run(async move {
             match change(c).await {
                 Ok(()) => {
                     on_success(&mut inodes.lock().unwrap());
@@ -517,7 +562,7 @@ impl Filesystem for MoshFs {
             return;
         };
         let (inodes, idmap) = (self.inodes.clone(), self.idmap);
-        self.rt.spawn(async move {
+        self.run(async move {
             match c.stat(&bytes(&path)).await {
                 Ok(node) => {
                     let ino = inodes.lock().unwrap().entry_ino(&path);
@@ -554,7 +599,7 @@ impl Filesystem for MoshFs {
             };
         };
         let idmap = self.idmap;
-        self.rt.spawn(async move {
+        self.run(async move {
             match c.stat(&bytes(&path)).await {
                 Ok(node) => reply.attr(&ttl(), &to_fuse(ino, &c.effective(ino, &node), idmap)),
                 Err(errno) => match fallback {
@@ -597,12 +642,18 @@ impl Filesystem for MoshFs {
         if let (Some(c), None) = (self.cached.clone(), server_fh) {
             match path {
                 Some(path) => {
-                    self.rt.spawn(async move {
+                    let work = async move {
                         match c.setattr(ino, &bytes(&path), mode, uid, gid, size, atime, mtime).await {
                             Ok(a) => reply.attr(&ttl(), &to_fuse(ino, &a, idmap)),
                             Err(errno) => reply.error(errno),
                         }
-                    });
+                    };
+                    // A truncation may copy the content first.
+                    if size.is_none() {
+                        self.run(work);
+                    } else {
+                        self.rt.spawn(work);
+                    }
                 }
                 // Deleted while open: only the content can still change.
                 None => match handle.as_deref() {
@@ -753,7 +804,7 @@ impl Filesystem for MoshFs {
         if self.cached.is_some() {
             let (c, inodes) = (self.cached.clone().expect("cache mode"), self.inodes.clone());
             self.upload_closed();
-            self.rt.spawn(async move {
+            self.run(async move {
                 match c.rename(&raw_from, &raw_to, flags).await {
                     Ok(moved) => {
                         if moved {
@@ -776,7 +827,8 @@ impl Filesystem for MoshFs {
         };
         if self.cached.is_some() {
             let from = bytes(&from);
-            return self.cached_entry(to, reply, move |c, p| async move { c.link(&from, &p).await });
+            // Not on this thread: a link may copy the content first.
+            return self.cached_entry_with(false, to, reply, move |c, p| async move { c.link(&from, &p).await });
         }
         let request = P::Link { from: bytes(&from), to: bytes(&to) };
         self.entry(to, request, reply);
@@ -791,7 +843,7 @@ impl Filesystem for MoshFs {
         };
         let (rpc, cached, handles, kept) = (self.rpc.clone(), self.cached.clone(), self.handles.clone(), self.kept.clone());
         let append = flags & libc::O_APPEND != 0;
-        self.rt.spawn(async move {
+        let work = async move {
             let mut keep = false;
             let path = bytes(&path);
             let opened = match &cached {
@@ -817,7 +869,13 @@ impl Filesystem for MoshFs {
             };
             let flags = if keep { fuser::consts::FOPEN_KEEP_CACHE } else { 0 };
             reply.opened(handles.add(ino, handle), flags);
-        });
+        };
+        // O_TRUNC may copy the content first.
+        if flags & libc::O_TRUNC == 0 {
+            self.run(work);
+        } else {
+            self.rt.spawn(work);
+        }
     }
 
     fn create(
@@ -838,7 +896,7 @@ impl Filesystem for MoshFs {
         let append = flags & libc::O_APPEND != 0;
         let (rpc, cached, inodes, handles, idmap) =
             (self.rpc.clone(), self.cached.clone(), self.inodes.clone(), self.handles.clone(), self.idmap);
-        self.rt.spawn(async move {
+        self.run(async move {
             let Some(c) = cached else {
                 return match rpc.call(P::Create { path: bytes(&path), mode, flags }).await {
                     Ok(Response::Created { fh, attr }) => {
@@ -1245,7 +1303,18 @@ mod tests {
         assert_eq!(wire(&t, dir).as_deref(), Some("x/y"));
         assert_eq!(wire(&t, file).as_deref(), Some("x/y/b/c.txt"));
         assert_eq!(wire(&t, sibling).as_deref(), Some("ab"));
-        assert_eq!(t.inos.get(&p("a")), None);
+        assert_eq!(t.inos.get(b"a".as_slice()), None);
+    }
+
+    #[test]
+    fn subtrees_dont_include_siblings_that_sort_nearby() {
+        // '-' and '.' sort before '/', '0' right after it.
+        let mut t = Inodes::new();
+        let inside = [t.ino_for(&p("a")), t.ino_for(&p("a/x")), t.ino_for(&p("a/x/y"))];
+        let outside = [t.ino_for(&p("a-1")), t.ino_for(&p("a.b")), t.ino_for(&p("a0")), t.ino_for(&p("b"))];
+        t.removed(&p("a"));
+        assert!(inside.iter().all(|&i| t.path(i).is_none()));
+        assert!(outside.iter().all(|&i| t.path(i).is_some()));
     }
 
     #[test]

@@ -158,7 +158,7 @@ the server is local, so this measures round trips and CPU, not bandwidth):
 | read them again | 33.9 s | 0.03 s | 0.03 s |
 | read a 50 MB file | 5.4 s | 0.6 s | 0.12 s |
 | write a 50 MB file, then sync | | 0.6 s | 0.26 s |
-| `cp -a` of 3,700 files, then sync | | 8.4 s | 1.7 s |
+| `cp -a` of 3,700 files, then sync | | 8.4 s | 0.9 s |
 | append to 200 files, then sync | 34.0 s | 0.4 s | 0.19 s |
 
 How it gets there:
@@ -171,6 +171,10 @@ How it gets there:
   consecutive attribute changes to a file are merged while queued.
 - The kernel keeps attributes, "not found" answers and file pages between
   opens for `--attr-timeout`, and listings carry attributes (READDIRPLUS).
+- File operations the cache can answer at once run on the FUSE thread
+  itself; only those that must wait (for the server) are handed to other
+  threads. The server runs the client's ordered changes on one thread, one
+  straight after another, rather than waking a waiting task for each.
 - The cache works in memory and saves in the background, so file
   operations never wait for the database; repeated changes to one item are
   saved once, and a change uploaded within a few milliseconds of being made
