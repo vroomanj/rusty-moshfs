@@ -1033,7 +1033,7 @@ impl Uploader {
                 None => {
                     self.note_version(*node, attr.version());
                     self.adopt_server_ino(tx, *node, path, attr.ino);
-                    self.update_other_links(tx, *node, path, attr, Some(*object), newer);
+                    self.update_other_links(tx, *node, path, attr, Some(*object), true, newer);
                     self.update_node(tx, *node, path, |n| {
                         n.version = Some(attr.version());
                         n.fetched_at = now_ms();
@@ -1192,6 +1192,9 @@ impl Uploader {
     /// Other names of the same file (hard links) changed too: their link
     /// count, times, and maybe content. `uploaded`: the content just
     /// uploaded, which names sharing it now have on the server too.
+    /// `content_changed`: the change was to the content (an upload or a
+    /// truncation), not only to attributes or names.
+    #[allow(clippy::too_many_arguments)]
     fn update_other_links(
         &self,
         tx: &Tx<'_>,
@@ -1199,6 +1202,7 @@ impl Uploader {
         path: &[u8],
         attr: &proto::Attr,
         uploaded: Option<u64>,
+        content_changed: bool,
         newer: bool,
     ) {
         // (Anything but a directory can have several names: symlinks,
@@ -1207,14 +1211,25 @@ impl Uploader {
             return;
         }
         let this = if nid != 0 { nid } else { tx.get(path).map_or(0, |n| n.nid) };
+        // The cached content this name has, which names sharing it have too
+        // (so any change made to it here is theirs already).
+        let shared = tx.get_by_nid(this).and_then(|(_, n)| n.object);
         tx.update_by_ino(attr.ino, this, |n| {
             if uploaded.is_some() && n.object == uploaded {
                 n.dirty = false; // the same content, now on the server
             } else if n.dirty {
                 n.version = Some(attr.version());
                 return;
-            } else if !n.version.is_some_and(|v| v.same_content(&attr.version())) {
-                n.object = None; // written through the other name: refetch
+            } else if content_changed
+                && !(n.object.is_some() && n.object == shared)
+                && !n.version.is_some_and(|v| v.same_content(&attr.version()))
+            {
+                // Written through the other name, into content this one
+                // doesn't share: refetch. (Not after a change of times,
+                // permissions or names: a new mtime from `touch` isn't new
+                // content, and dropping it would leave this name uncached,
+                // unreadable offline.)
+                n.object = None;
             }
             n.version = Some(attr.version());
             n.attr = merge_attrs(&n.attr, attr, false, newer);
@@ -1279,7 +1294,8 @@ impl Uploader {
             let path = op.paths().last().cloned().unwrap_or_default();
             self.adopt_server_ino(tx, node, &path, a.ino);
             if !matches!(request, Request::Rename { .. }) {
-                self.update_other_links(tx, node, &path, a, None, newer);
+                let truncated = matches!(request, Request::SetAttr { size: Some(_), .. });
+                self.update_other_links(tx, node, &path, a, None, truncated, newer);
             }
         }
         // Server attributes for a node, keeping what's newer locally.

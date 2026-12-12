@@ -504,6 +504,20 @@ thaw
 sync "$M"
 check "  ...and the server has one file under both names" [ "$(stat -c '%i %h' "$E/hl-c")" = "$(stat -c '%i %h' "$E/hl-d")" -a "$(cat "$E/hl-d")" = "$(printf 'offline\nmore')" ]
 check "  ...and the rest of the server's copy is right" [ "$(cat "$E/hl-a")" = "$(printf 'one\ntwo\nthree')" -a ! -e "$E/hl-b" ]
+# A new mtime set through one name isn't new content: the other names keep
+# their cached copy. (Renamed while the touch was queued, the other name is
+# the one the kernel opens the file by, so it must still read offline.)
+echo shared >"$M/hl-e"
+ln "$M/hl-e" "$M/hl-f"
+sync "$M"
+freeze
+touch -d '2002-03-04 05:06:07' "$M/hl-e"
+mv "$M/hl-e" "$M/hl-g"
+thaw
+sync "$M"
+freeze
+check "  ...after touch and rename of one name, the file still reads offline" [ "$(timeout 5 cat "$M/hl-f")" = shared ]
+thaw
 unmount_fs
 
 echo "== inode numbers: the server's, kept across remounts, unique across filesystems"
