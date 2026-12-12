@@ -506,6 +506,31 @@ check "  ...and the server has one file under both names" [ "$(stat -c '%i %h' "
 check "  ...and the rest of the server's copy is right" [ "$(cat "$E/hl-a")" = "$(printf 'one\ntwo\nthree')" -a ! -e "$E/hl-b" ]
 unmount_fs
 
+echo "== inode numbers: the server's, kept across remounts, unique across filesystems"
+echo x >"$E/ino-file"
+# A second filesystem inside the export whose files have the same inode
+# numbers as some outside it: a nested moshfs mount of one of its folders.
+mkdir -p "$E/xdev-real" "$E/xdev-mnt"
+echo y >"$E/xdev-real/f"
+"$BIN" mount --local --cache-dir "$W/cache-xdev" "$E/xdev-real" "$E/xdev-mnt" >"$W/xdev.log" 2>&1 &
+XDEV=$!
+for _ in $(seq 50); do findmnt "$E/xdev-mnt" >/dev/null && break; sleep 0.2; done
+mount_fs inos
+check "a file's inode number is the server's" [ "$(stat -c %i "$M/ino-file")" = "$(stat -c %i "$E/ino-file")" ]
+check "  ...an equal number on another filesystem in the export isn't taken for the same file" \
+    [ "$(stat -c %i "$E/xdev-mnt/f")" = "$(stat -c %i "$E/xdev-real/f")" -a \
+      "$(stat -c %i "$M/xdev-mnt/f")" != "$(stat -c %i "$M/xdev-real/f")" -a "$(stat -c %h "$M/xdev-mnt/f")" = 1 ]
+echo new >"$M/ino-new"
+sync "$M"
+unmount_fs
+mount_fs inos
+check "  ...the same after remounting" [ "$(stat -c %i "$M/ino-file")" = "$(stat -c %i "$E/ino-file")" ]
+check "  ...and a file made through the mount shows the server's number after it" [ "$(stat -c %i "$M/ino-new")" = "$(stat -c %i "$E/ino-new")" ]
+unmount_fs
+kill -INT "$XDEV" 2>/dev/null
+wait "$XDEV" 2>/dev/null
+for _ in $(seq 50); do findmnt "$E/xdev-mnt" >/dev/null || break; sleep 0.2; done
+
 echo "== renaming one name of a file onto another"
 mount_fs hardlinks
 echo shared >"$M/hl1"

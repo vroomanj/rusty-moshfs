@@ -232,6 +232,9 @@ async fn serve(
         socket,
         Arc::new(quinn::TokioRuntime),
     )?;
+    if let Ok(m) = fs::metadata(&root) {
+        let _ = ROOT_DEV.set(m.dev());
+    }
     let state = Arc::new(State {
         root,
         token,
@@ -1124,9 +1127,37 @@ fn sanitize_name(name: &str) -> String {
     if clean.is_empty() { "client".into() } else { clean }
 }
 
+/// The device the export is on (see `ino_of`).
+static ROOT_DEV: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// A file's number for the client: its inode number if it's on the
+/// export's own filesystem; for one on another filesystem mounted inside
+/// the export, a number made from its device and inode, with bit 62 set,
+/// since inode numbers are only unique within a filesystem (and the client
+/// takes equal numbers for one file under several names). Real numbers of
+/// 2^62 and up, never seen in practice, go the same way, so the two ranges
+/// can't meet. (The client's own numbers, for files not here yet, have bit
+/// 63 set.)
+fn ino_of(m: &fs::Metadata) -> u64 {
+    const FOREIGN: u64 = 1 << 62;
+    match ROOT_DEV.get() {
+        Some(&dev) if m.dev() != dev || m.ino() >= FOREIGN => {
+            // splitmix64 of (dev, ino): spreads them over the 62 bits left.
+            let mix = |mut z: u64| {
+                z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            };
+            FOREIGN | (mix(m.dev() ^ mix(m.ino())) & (FOREIGN - 1))
+        }
+        _ => m.ino(),
+    }
+}
+
 fn attr_of(m: &fs::Metadata) -> Attr {
     Attr {
-        ino: m.ino(),
+        ino: ino_of(m),
         size: m.size(),
         blocks: m.blocks(),
         atime: (m.atime(), m.atime_nsec() as u32),

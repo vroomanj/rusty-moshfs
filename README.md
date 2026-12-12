@@ -100,6 +100,11 @@ then don't wait for the network:
   second Ctrl-C leaves the rest for the next mount; a third exits at once
   (needed if a program still has files open on the mount, which keeps it
   alive). Ctrl-C before the mount is up stops the server and exits.
+- **Inode numbers** (`st_ino`) are the server's, so they stay the same
+  across remounts (git's index stays valid) and match what you see on the
+  server; every name of a hard-linked file shows the same one (so
+  `rsync -H`, `cp -a`, `tar` and `du` recognise hard links). A filesystem
+  mounted inside the export gets numbers of its own that can't clash.
 - **Hard links** are one file under several names, as on a local disk:
   one inode to the kernel, one cached content and set of attributes, so a
   write or chmod through one name shows under the others at once, offline
@@ -323,11 +328,8 @@ client; default one day).
 
 - Offline, changes in a directory the cache has never listed wait for the
   connection (the cache can't tell whether a name is taken there).
-- Inode numbers (`st_ino`) are the mount's own: stable while mounted, and
-  shared by every name of a hard-linked file (so `rsync -H`, `cp -a`,
-  `tar` and `du` recognise hard links), but different after remounting
-  (tools that remember them, such as git's index, re-check those files
-  once).
+- A file made through the mount shows an inode number of the client's own
+  until the next remount, then the server's.
 - Writing to a large file you haven't read downloads it first (see above).
   Files over `--max-cached-file` aren't cached at all, so writes to them
   wait for the server.

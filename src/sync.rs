@@ -1130,7 +1130,9 @@ impl Uploader {
         uploaded: Option<u64>,
         newer: bool,
     ) {
-        if attr.kind != Kind::File || attr.nlink < 2 {
+        // (Anything but a directory can have several names: symlinks,
+        // devices and FIFOs too.)
+        if attr.kind == Kind::Dir || attr.nlink < 2 {
             return;
         }
         let this = if nid != 0 { nid } else { tx.get(path).map_or(0, |n| n.nid) };

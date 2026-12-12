@@ -10,6 +10,7 @@
 //! with --no-cache, and for files too big to cache, they go straight to the
 //! server ("direct").
 
+use crate::cache::LOCAL_INO;
 use crate::cached::{Cached, Obj, Opened, FLUSH_AFTER};
 use crate::client::Rpc;
 use crate::proto::{self, Attr, Kind, Request as P, Response, SetTime};
@@ -104,8 +105,10 @@ impl Inodes {
     }
 
     /// The inode for `path`: the one it has, else the one of the same file
-    /// under another name (`file`: its identity), else a new one.
-    fn ino_for(&mut self, path: &Path, file: Option<u64>) -> u64 {
+    /// under another name, else a new one. `attr`: its attributes, if fresh
+    /// (for its identity, and its number: see `new_ino`).
+    fn ino_for(&mut self, path: &Path, attr: Option<&Attr>) -> u64 {
+        let file = attr.and_then(file_identity);
         let key = path.as_os_str().as_bytes();
         if let Some(&ino) = self.inos.get(key) {
             match file.map(|f| (f, self.by_file.get(&f).copied())) {
@@ -126,11 +129,7 @@ impl Inodes {
         }
         let ino = match file.and_then(|f| self.by_file.get(&f).copied()) {
             Some(ino) => ino,
-            None => {
-                let ino = self.next;
-                self.next += 1;
-                ino
-            }
+            None => self.new_ino(attr.map(|a| a.ino)),
         };
         self.inos.insert(key.to_vec(), ino);
         self.names.entry(ino).or_default().push(path.to_path_buf());
@@ -138,6 +137,30 @@ impl Inodes {
             self.identify(ino, f);
         }
         ino
+    }
+
+    /// A number for a new inode. It's also what `stat` shows (fuser takes
+    /// one for the other), so it's the server's inode number when known: the
+    /// same at every mount, and as seen on the server. Otherwise (a file made
+    /// here, not on the server yet), one of our own with the top bit set,
+    /// which the server's never have; after a remount it shows the server's.
+    /// Never a number the kernel may still hold for another file (a deleted
+    /// file still open, whose number the server reused).
+    fn new_ino(&mut self, server: Option<u64>) -> u64 {
+        let free = |n: &u64| {
+            *n > ROOT_INO
+                && n & LOCAL_INO == 0
+                && !self.names.contains_key(n)
+                && !self.lookups.contains_key(n)
+                && !self.files_of.contains_key(n)
+        };
+        match server.filter(free) {
+            Some(n) => n,
+            None => {
+                self.next += 1;
+                LOCAL_INO | self.next
+            }
+        }
     }
 
     /// Record that `ino` is file `f` (unless another live inode already is).
@@ -151,8 +174,8 @@ impl Inodes {
 
     /// The inode for `path`, counted as handed to the kernel (an entry
     /// reply), which will forget it again later.
-    fn entry_ino(&mut self, path: &Path, file: Option<u64>) -> u64 {
-        let ino = self.ino_for(path, file);
+    fn entry_ino(&mut self, path: &Path, attr: Option<&Attr>) -> u64 {
+        let ino = self.ino_for(path, attr);
         *self.lookups.entry(ino).or_insert(0) += 1;
         ino
     }
@@ -424,7 +447,7 @@ impl MoshFs {
         self.rt.spawn(async move {
             match rpc.call(request).await {
                 Ok(Response::Attr(a)) => {
-                    let ino = inodes.lock().unwrap().entry_ino(&path, file_identity(&a));
+                    let ino = inodes.lock().unwrap().entry_ino(&path, Some(&a));
                     reply.entry(&ttl(), &to_fuse(ino, &a, idmap), 0);
                 }
                 Ok(_) => reply.error(EIO),
@@ -482,7 +505,7 @@ impl MoshFs {
         let work = async move {
             match change(c, bytes(&path)).await {
                 Ok(a) => {
-                    let ino = inodes.lock().unwrap().entry_ino(&path, file_identity(&a));
+                    let ino = inodes.lock().unwrap().entry_ino(&path, Some(&a));
                     reply.entry(&ttl(), &to_fuse(ino, &a, idmap), 0);
                 }
                 Err(errno) => reply.error(errno),
@@ -646,7 +669,7 @@ impl Filesystem for MoshFs {
             self.rt.spawn(async move {
                 match rpc.call(P::Stat { path: bytes(&path) }).await {
                     Ok(Response::Attr(a)) => {
-                        let ino = inodes.lock().unwrap().entry_ino(&path, file_identity(&a));
+                        let ino = inodes.lock().unwrap().entry_ino(&path, Some(&a));
                         reply.entry(&ttl(), &to_fuse(ino, &a, idmap), 0);
                     }
                     Ok(_) => reply.error(EIO),
@@ -659,7 +682,7 @@ impl Filesystem for MoshFs {
         self.run(async move {
             match c.stat(&bytes(&path)).await {
                 Ok(node) => {
-                    let ino = inodes.lock().unwrap().entry_ino(&path, file_identity(&node.attr));
+                    let ino = inodes.lock().unwrap().entry_ino(&path, Some(&node.attr));
                     reply.entry(&ttl(), &to_fuse(ino, &c.effective(ino, &node), idmap), 0);
                 }
                 // Let the kernel remember that it doesn't exist (inode 0 is
@@ -1009,7 +1032,7 @@ impl Filesystem for MoshFs {
             let Some(c) = cached else {
                 return match rpc.call(P::Create { path: bytes(&path), mode, flags }).await {
                     Ok(Response::Created { fh, attr }) => {
-                        let ino = inodes.lock().unwrap().entry_ino(&path, file_identity(&attr));
+                        let ino = inodes.lock().unwrap().entry_ino(&path, Some(&attr));
                         let fh = handles.add(ino, Handle::Direct { fh });
                         reply.created(&ttl(), &to_fuse(ino, &attr, idmap), 0, fh, 0);
                     }
@@ -1034,7 +1057,7 @@ impl Filesystem for MoshFs {
                         Ok(node) => node,
                         Err(e) => return reply.error(e),
                     };
-                    let ino = inodes.lock().unwrap().entry_ino(&path, file_identity(&node.attr));
+                    let ino = inodes.lock().unwrap().entry_ino(&path, Some(&node.attr));
                     let handle = match c.open(ino, &raw, flags & !libc::O_CREAT).await {
                         Ok(Opened::Cached(obj)) => Handle::Cached { obj, append, attr: node.attr.clone() },
                         Ok(Opened::Direct(fh)) => Handle::Direct { fh },
@@ -1292,8 +1315,8 @@ impl Filesystem for MoshFs {
                     let name = OsString::from_vec(name);
                     // (Identity only from fresh attributes: a stale one
                     // could merge two different files.)
-                    let file = node.as_ref().map(|n| &n.attr).or(attr.as_ref()).and_then(file_identity);
-                    let child = inodes.ino_for(&path.join(&name), file);
+                    let fresh = node.as_ref().map(|n| &n.attr).or(attr.as_ref());
+                    let child = inodes.ino_for(&path.join(&name), fresh);
                     let attr = match (&cached, node, attr) {
                         (Some(c), Some(node), _) => Some(to_fuse(child, &c.effective(child, &node), idmap)),
                         (_, _, Some(a)) => Some(to_fuse(child, &a, idmap)),
@@ -1414,6 +1437,11 @@ mod tests {
         }
     }
 
+    /// Fresh attributes of a file with server inode number `ino`.
+    fn file(ino: u64) -> Attr {
+        Attr { ino, ..blank_attr(Kind::File) }
+    }
+
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
     }
@@ -1474,9 +1502,9 @@ mod tests {
     #[test]
     fn names_of_one_file_share_an_inode() {
         let mut t = Inodes::new();
-        let a = t.entry_ino(&p("a"), Some(77));
-        let b = t.entry_ino(&p("d/b"), Some(77));
-        let other = t.entry_ino(&p("c"), Some(78));
+        let a = t.entry_ino(&p("a"), Some(&file(77)));
+        let b = t.entry_ino(&p("d/b"), Some(&file(77)));
+        let other = t.entry_ino(&p("c"), Some(&file(78)));
         assert_eq!(a, b, "hard links: one inode");
         assert_ne!(a, other);
         // One name goes: the other still reaches the inode.
@@ -1485,18 +1513,39 @@ mod tests {
         // Renaming a name keeps the sharing.
         t.add_name(b, &p("e"));
         t.renamed(&p("e"), &p("f"));
-        assert_eq!(t.entry_ino(&p("f"), Some(77)), b);
-        assert_eq!(t.entry_ino(&p("d/b"), Some(77)), b);
+        assert_eq!(t.entry_ino(&p("f"), Some(&file(77))), b);
+        assert_eq!(t.entry_ino(&p("d/b"), Some(&file(77))), b);
     }
 
     #[test]
     fn a_name_seen_before_its_identity_joins_its_file() {
         let mut t = Inodes::new();
-        let a = t.entry_ino(&p("a"), Some(5));
+        let a = t.entry_ino(&p("a"), Some(&file(5)));
         let early = t.ino_for(&p("b"), None); // e.g. listed with stale attributes
         assert_ne!(early, a);
-        assert_eq!(t.entry_ino(&p("b"), Some(5)), a, "joins the file's inode once known");
+        assert_eq!(t.entry_ino(&p("b"), Some(&file(5))), a, "joins the file's inode once known");
         assert_eq!(t.path(early), None, "the stand-in inode has no name left");
+    }
+
+    #[test]
+    fn inode_numbers_are_the_servers_when_free() {
+        let mut t = Inodes::new();
+        assert_eq!(t.entry_ino(&p("a"), Some(&file(1234))), 1234, "the server's number, stable across mounts");
+        let made_here = t.entry_ino(&p("new"), None);
+        assert!(made_here & LOCAL_INO != 0, "a file not on the server yet: our own range");
+        // The number is still held for a deleted file (e.g. open): a new
+        // file the server gave the same number gets one of our own.
+        t.removed(&p("a"));
+        let reused = t.entry_ino(&p("b"), Some(&file(1234)));
+        assert!(reused & LOCAL_INO != 0);
+        // A further name with that number is another name of b's file.
+        assert_eq!(t.entry_ino(&p("b2"), Some(&file(1234))), reused);
+        // Once all that is gone and forgotten, the number is free again.
+        t.forget(1234, 1);
+        t.removed(&p("b"));
+        t.removed(&p("b2"));
+        t.forget(reused, 2);
+        assert_eq!(t.entry_ino(&p("c"), Some(&file(1234))), 1234);
     }
 
     #[test]
@@ -1504,9 +1553,9 @@ mod tests {
         // Server inode numbers are reused after a delete: a new file with
         // the old number must not be taken for the deleted one.
         let mut t = Inodes::new();
-        let old = t.entry_ino(&p("a"), Some(9));
+        let old = t.entry_ino(&p("a"), Some(&file(9)));
         t.removed(&p("a"));
-        let new = t.entry_ino(&p("b"), Some(9));
+        let new = t.entry_ino(&p("b"), Some(&file(9)));
         assert_ne!(old, new);
     }
 
