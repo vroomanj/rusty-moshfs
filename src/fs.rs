@@ -65,46 +65,137 @@ impl IdMap {
 
 #[derive(Default)]
 struct Inodes {
-    paths: HashMap<u64, PathBuf>,
-    /// Keyed by the path's bytes: comparing those is one memcmp, where
-    /// comparing Paths splits both into components every time. Everything
-    /// below "a" is the range ["a/", "a0") ('0' follows '/').
+    /// Each inode's names: one, or several for a hard-linked file (requests
+    /// about the inode use the first; any would do).
+    names: HashMap<u64, Vec<PathBuf>>,
+    /// Name -> inode. Keyed by the path's bytes: comparing those is one
+    /// memcmp, where comparing Paths splits both into components every time.
+    /// Everything below "a" is the range ["a/", "a0") ('0' follows '/').
     inos: std::collections::BTreeMap<Vec<u8>, u64>,
+    /// File identity (see `file_identity`) -> inode, so that every name of
+    /// a hard-linked file is the same inode to the kernel, as on a local
+    /// disk (one page cache, one set of attributes, one st_ino, which is
+    /// how rsync -H, cp -a, tar and du recognise hard links).
+    by_file: HashMap<u64, u64>,
+    /// Inode -> the identities it goes by.
+    files_of: HashMap<u64, Vec<u64>>,
     /// How many times the kernel was given each inode (it forgets them).
     lookups: HashMap<u64, u64>,
     next: u64,
 }
 
+/// What makes two names the same file: the server's inode number (or the
+/// cache's stand-in for a file linked before it reached the server). None
+/// for directories (they have one name) and for files not identified yet.
+fn file_identity(attr: &Attr) -> Option<u64> {
+    (attr.kind != Kind::Dir && attr.ino != 0).then_some(attr.ino)
+}
+
 impl Inodes {
     fn new() -> Self {
         let mut inodes = Inodes { next: ROOT_INO + 1, ..Default::default() };
-        inodes.paths.insert(ROOT_INO, PathBuf::new());
+        inodes.names.insert(ROOT_INO, vec![PathBuf::new()]);
         inodes.inos.insert(Vec::new(), ROOT_INO);
         inodes
     }
 
     fn path(&self, ino: u64) -> Option<PathBuf> {
-        self.paths.get(&ino).cloned()
+        self.names.get(&ino).and_then(|n| n.first()).cloned()
     }
 
-    fn ino_for(&mut self, path: &Path) -> u64 {
+    /// The inode for `path`: the one it has, else the one of the same file
+    /// under another name (`file`: its identity), else a new one.
+    fn ino_for(&mut self, path: &Path, file: Option<u64>) -> u64 {
         let key = path.as_os_str().as_bytes();
         if let Some(&ino) = self.inos.get(key) {
+            match file.map(|f| (f, self.by_file.get(&f).copied())) {
+                // Another name of a file that has its own inode already
+                // (this name was seen before its identity was known): it
+                // joins that inode. The kernel sees the new number on its
+                // next lookup and drops its old entry.
+                Some((_, Some(other))) if other != ino => {
+                    self.drop_name(ino, path, false);
+                    self.inos.insert(key.to_vec(), other);
+                    self.names.entry(other).or_default().push(path.to_path_buf());
+                    return other;
+                }
+                Some((f, _)) => self.identify(ino, f),
+                None => {}
+            }
             return ino;
         }
-        let ino = self.next;
-        self.next += 1;
-        self.paths.insert(ino, path.to_path_buf());
+        let ino = match file.and_then(|f| self.by_file.get(&f).copied()) {
+            Some(ino) => ino,
+            None => {
+                let ino = self.next;
+                self.next += 1;
+                ino
+            }
+        };
         self.inos.insert(key.to_vec(), ino);
+        self.names.entry(ino).or_default().push(path.to_path_buf());
+        if let Some(f) = file {
+            self.identify(ino, f);
+        }
         ino
+    }
+
+    /// Record that `ino` is file `f` (unless another live inode already is).
+    fn identify(&mut self, ino: u64, f: u64) {
+        if self.by_file.contains_key(&f) {
+            return;
+        }
+        self.by_file.insert(f, ino);
+        self.files_of.entry(ino).or_default().push(f);
     }
 
     /// The inode for `path`, counted as handed to the kernel (an entry
     /// reply), which will forget it again later.
-    fn entry_ino(&mut self, path: &Path) -> u64 {
-        let ino = self.ino_for(path);
+    fn entry_ino(&mut self, path: &Path, file: Option<u64>) -> u64 {
+        let ino = self.ino_for(path, file);
         *self.lookups.entry(ino).or_insert(0) += 1;
         ino
+    }
+
+    /// A new name for an existing inode (a hard link made here), counted as
+    /// handed to the kernel.
+    fn add_name(&mut self, ino: u64, path: &Path) {
+        let key = bytes(path);
+        if let Some(old) = self.inos.insert(key, ino) {
+            if old != ino {
+                self.drop_name(old, path, false);
+            }
+        }
+        let names = self.names.entry(ino).or_default();
+        if !names.iter().any(|p| p == path) {
+            names.push(path.to_path_buf());
+        }
+        *self.lookups.entry(ino).or_insert(0) += 1;
+    }
+
+    /// Remove one name of `ino`. With none left, the inode keeps its number
+    /// for the kernel (an open file may still use it) but has no path, and
+    /// unless `keep_identity` (a rename, whose names come straight back) it
+    /// no longer stands for its file: a new file may get its server inode
+    /// number once it's deleted.
+    fn drop_name(&mut self, ino: u64, path: &Path, keep_identity: bool) {
+        if let Some(names) = self.names.get_mut(&ino) {
+            names.retain(|p| p != path);
+            if names.is_empty() {
+                self.names.remove(&ino);
+                if !keep_identity {
+                    self.forget_identity(ino);
+                }
+            }
+        }
+    }
+
+    fn forget_identity(&mut self, ino: u64) {
+        for f in self.files_of.remove(&ino).unwrap_or_default() {
+            if self.by_file.get(&f) == Some(&ino) {
+                self.by_file.remove(&f);
+            }
+        }
     }
 
     /// The kernel dropped `n` references; with none left, the inode number
@@ -122,17 +213,19 @@ impl Inodes {
         };
         if left == 0 {
             self.lookups.remove(&ino);
-            if let Some(path) = self.paths.remove(&ino) {
+            for path in self.names.remove(&ino).unwrap_or_default() {
                 let key = path.as_os_str().as_bytes();
                 if self.inos.get(key) == Some(&ino) {
                     self.inos.remove(key);
                 }
             }
+            self.forget_identity(ino);
         }
     }
 
-    /// Take `path` and everything below it out of the map.
-    fn take_tree(&mut self, path: &Path) -> Vec<(PathBuf, u64)> {
+    /// Take `path` and everything below it out of the map. `keep_identity`:
+    /// for a rename (see `drop_name`).
+    fn take_tree(&mut self, path: &Path, keep_identity: bool) -> Vec<(PathBuf, u64)> {
         let key = path.as_os_str().as_bytes();
         let mut keys: Vec<Vec<u8>> = if key.is_empty() {
             self.inos.keys().cloned().collect()
@@ -147,8 +240,9 @@ impl Inodes {
         let mut taken = Vec::with_capacity(keys.len());
         for k in keys {
             if let Some(ino) = self.inos.remove(&k) {
-                self.paths.remove(&ino);
-                taken.push((PathBuf::from(OsString::from_vec(k)), ino));
+                let p = PathBuf::from(OsString::from_vec(k));
+                self.drop_name(ino, &p, keep_identity);
+                taken.push((p, ino));
             }
         }
         taken
@@ -161,23 +255,23 @@ impl Inodes {
             // would then fail to open a file as "config/" with ENOTDIR.
             let new = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
             self.inos.insert(bytes(&new), ino);
-            self.paths.insert(ino, new);
+            self.names.entry(ino).or_default().push(new);
         }
     }
 
     fn removed(&mut self, path: &Path) {
-        self.take_tree(path);
+        self.take_tree(path, false);
     }
 
     fn renamed(&mut self, from: &Path, to: &Path) {
-        let moved = self.take_tree(from);
-        self.take_tree(to); // whatever was replaced at the destination
+        let moved = self.take_tree(from, true);
+        self.take_tree(to, false); // whatever was replaced at the destination
         self.put_tree(moved, from, to);
     }
 
     fn exchanged(&mut self, a: &Path, b: &Path) {
-        let at_a = self.take_tree(a);
-        let at_b = self.take_tree(b);
+        let at_a = self.take_tree(a, true);
+        let at_b = self.take_tree(b, true);
         self.put_tree(at_a, a, b);
         self.put_tree(at_b, b, a);
     }
@@ -330,7 +424,7 @@ impl MoshFs {
         self.rt.spawn(async move {
             match rpc.call(request).await {
                 Ok(Response::Attr(a)) => {
-                    let ino = inodes.lock().unwrap().entry_ino(&path);
+                    let ino = inodes.lock().unwrap().entry_ino(&path, file_identity(&a));
                     reply.entry(&ttl(), &to_fuse(ino, &a, idmap), 0);
                 }
                 Ok(_) => reply.error(EIO),
@@ -388,7 +482,7 @@ impl MoshFs {
         let work = async move {
             match change(c, bytes(&path)).await {
                 Ok(a) => {
-                    let ino = inodes.lock().unwrap().entry_ino(&path);
+                    let ino = inodes.lock().unwrap().entry_ino(&path, file_identity(&a));
                     reply.entry(&ttl(), &to_fuse(ino, &a, idmap), 0);
                 }
                 Err(errno) => reply.error(errno),
@@ -552,7 +646,7 @@ impl Filesystem for MoshFs {
             self.rt.spawn(async move {
                 match rpc.call(P::Stat { path: bytes(&path) }).await {
                     Ok(Response::Attr(a)) => {
-                        let ino = inodes.lock().unwrap().entry_ino(&path);
+                        let ino = inodes.lock().unwrap().entry_ino(&path, file_identity(&a));
                         reply.entry(&ttl(), &to_fuse(ino, &a, idmap), 0);
                     }
                     Ok(_) => reply.error(EIO),
@@ -565,7 +659,7 @@ impl Filesystem for MoshFs {
         self.run(async move {
             match c.stat(&bytes(&path)).await {
                 Ok(node) => {
-                    let ino = inodes.lock().unwrap().entry_ino(&path);
+                    let ino = inodes.lock().unwrap().entry_ino(&path, file_identity(&node.attr));
                     reply.entry(&ttl(), &to_fuse(ino, &c.effective(ino, &node), idmap), 0);
                 }
                 // Let the kernel remember that it doesn't exist (inode 0 is
@@ -825,10 +919,25 @@ impl Filesystem for MoshFs {
         let (Some(from), Some(to)) = (self.path(ino), self.child(newparent, newname)) else {
             return reply.error(ENOENT);
         };
-        if self.cached.is_some() {
-            let from = bytes(&from);
-            // Not on this thread: a link may copy the content first.
-            return self.cached_entry_with(false, to, reply, move |c, p| async move { c.link(&from, &p).await });
+        if let Some(c) = self.cached.clone() {
+            // The new name is the same inode as the source, as on a local
+            // disk (the cache shares its content and attributes too).
+            self.upload_closed();
+            let (inodes, idmap, from) = (self.inodes.clone(), self.idmap, bytes(&from));
+            self.rt.spawn(async move {
+                match c.link(&from, &bytes(&to)).await {
+                    Ok(a) => {
+                        let mut inodes = inodes.lock().unwrap();
+                        inodes.add_name(ino, &to);
+                        if let Some(f) = file_identity(&a) {
+                            inodes.identify(ino, f);
+                        }
+                        reply.entry(&ttl(), &to_fuse(ino, &a, idmap), 0);
+                    }
+                    Err(errno) => reply.error(errno),
+                }
+            });
+            return;
         }
         let request = P::Link { from: bytes(&from), to: bytes(&to) };
         self.entry(to, request, reply);
@@ -900,7 +1009,7 @@ impl Filesystem for MoshFs {
             let Some(c) = cached else {
                 return match rpc.call(P::Create { path: bytes(&path), mode, flags }).await {
                     Ok(Response::Created { fh, attr }) => {
-                        let ino = inodes.lock().unwrap().entry_ino(&path);
+                        let ino = inodes.lock().unwrap().entry_ino(&path, file_identity(&attr));
                         let fh = handles.add(ino, Handle::Direct { fh });
                         reply.created(&ttl(), &to_fuse(ino, &attr, idmap), 0, fh, 0);
                     }
@@ -911,7 +1020,7 @@ impl Filesystem for MoshFs {
             let raw = bytes(&path);
             let ino_for = {
                 let (inodes, path) = (inodes.clone(), path.clone());
-                move || inodes.lock().unwrap().entry_ino(&path)
+                move || inodes.lock().unwrap().entry_ino(&path, None)
             };
             match c.create(ino_for, &raw, mode).await {
                 Ok((ino, obj, attr)) => {
@@ -925,7 +1034,7 @@ impl Filesystem for MoshFs {
                         Ok(node) => node,
                         Err(e) => return reply.error(e),
                     };
-                    let ino = inodes.lock().unwrap().entry_ino(&path);
+                    let ino = inodes.lock().unwrap().entry_ino(&path, file_identity(&node.attr));
                     let handle = match c.open(ino, &raw, flags & !libc::O_CREAT).await {
                         Ok(Opened::Cached(obj)) => Handle::Cached { obj, append, attr: node.attr.clone() },
                         Ok(Opened::Direct(fh)) => Handle::Direct { fh },
@@ -1174,14 +1283,17 @@ impl Filesystem for MoshFs {
             };
             let listing: DirListing = {
                 let mut inodes = inodes.lock().unwrap();
-                let parent_ino = path.parent().map_or(ROOT_INO, |p| inodes.ino_for(p));
+                let parent_ino = path.parent().map_or(ROOT_INO, |p| inodes.ino_for(p, None));
                 let mut listing = vec![
                     (ino, FileType::Directory, OsString::from("."), None),
                     (parent_ino, FileType::Directory, OsString::from(".."), None),
                 ];
                 for (name, kind, node, attr) in entries {
                     let name = OsString::from_vec(name);
-                    let child = inodes.ino_for(&path.join(&name));
+                    // (Identity only from fresh attributes: a stale one
+                    // could merge two different files.)
+                    let file = node.as_ref().map(|n| &n.attr).or(attr.as_ref()).and_then(file_identity);
+                    let child = inodes.ino_for(&path.join(&name), file);
                     let attr = match (&cached, node, attr) {
                         (Some(c), Some(node), _) => Some(to_fuse(child, &c.effective(child, &node), idmap)),
                         (_, _, Some(a)) => Some(to_fuse(child, &a, idmap)),
@@ -1296,6 +1408,12 @@ impl Filesystem for MoshFs {
 mod tests {
     use super::*;
 
+    impl Inodes {
+        fn ino_for_test(&mut self, path: &Path) -> u64 {
+            self.ino_for(path, None)
+        }
+    }
+
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
     }
@@ -1309,9 +1427,9 @@ mod tests {
     #[test]
     fn rename_moves_a_whole_subtree() {
         let mut t = Inodes::new();
-        let dir = t.ino_for(&p("a"));
-        let file = t.ino_for(&p("a/b/c.txt"));
-        let sibling = t.ino_for(&p("ab")); // shares a string prefix, not a path prefix
+        let dir = t.ino_for_test(&p("a"));
+        let file = t.ino_for_test(&p("a/b/c.txt"));
+        let sibling = t.ino_for_test(&p("ab")); // shares a string prefix, not a path prefix
         t.renamed(&p("a"), &p("x/y"));
         assert_eq!(wire(&t, dir).as_deref(), Some("x/y"));
         assert_eq!(wire(&t, file).as_deref(), Some("x/y/b/c.txt"));
@@ -1323,8 +1441,8 @@ mod tests {
     fn subtrees_dont_include_siblings_that_sort_nearby() {
         // '-' and '.' sort before '/', '0' right after it.
         let mut t = Inodes::new();
-        let inside = [t.ino_for(&p("a")), t.ino_for(&p("a/x")), t.ino_for(&p("a/x/y"))];
-        let outside = [t.ino_for(&p("a-1")), t.ino_for(&p("a.b")), t.ino_for(&p("a0")), t.ino_for(&p("b"))];
+        let inside = [t.ino_for_test(&p("a")), t.ino_for_test(&p("a/x")), t.ino_for_test(&p("a/x/y"))];
+        let outside = [t.ino_for_test(&p("a-1")), t.ino_for_test(&p("a.b")), t.ino_for_test(&p("a0")), t.ino_for_test(&p("b"))];
         t.removed(&p("a"));
         assert!(inside.iter().all(|&i| t.path(i).is_none()));
         assert!(outside.iter().all(|&i| t.path(i).is_some()));
@@ -1333,8 +1451,8 @@ mod tests {
     #[test]
     fn rename_over_an_existing_file_forgets_it() {
         let mut t = Inodes::new();
-        let src = t.ino_for(&p("new"));
-        let old = t.ino_for(&p("target"));
+        let src = t.ino_for_test(&p("new"));
+        let old = t.ino_for_test(&p("target"));
         t.renamed(&p("new"), &p("target"));
         assert_eq!(wire(&t, src).as_deref(), Some("target"));
         assert_eq!(t.path(old), None);
@@ -1343,9 +1461,9 @@ mod tests {
     #[test]
     fn exchange_swaps_two_subtrees() {
         let mut t = Inodes::new();
-        let a = t.ino_for(&p("a/f"));
-        let b = t.ino_for(&p("b/g"));
-        let (dir_a, dir_b) = (t.ino_for(&p("a")), t.ino_for(&p("b")));
+        let a = t.ino_for_test(&p("a/f"));
+        let b = t.ino_for_test(&p("b/g"));
+        let (dir_a, dir_b) = (t.ino_for_test(&p("a")), t.ino_for_test(&p("b")));
         t.exchanged(&p("a"), &p("b"));
         assert_eq!(wire(&t, dir_a).as_deref(), Some("b"));
         assert_eq!(wire(&t, dir_b).as_deref(), Some("a"));
@@ -1354,9 +1472,48 @@ mod tests {
     }
 
     #[test]
+    fn names_of_one_file_share_an_inode() {
+        let mut t = Inodes::new();
+        let a = t.entry_ino(&p("a"), Some(77));
+        let b = t.entry_ino(&p("d/b"), Some(77));
+        let other = t.entry_ino(&p("c"), Some(78));
+        assert_eq!(a, b, "hard links: one inode");
+        assert_ne!(a, other);
+        // One name goes: the other still reaches the inode.
+        t.removed(&p("a"));
+        assert_eq!(wire(&t, b).as_deref(), Some("d/b"));
+        // Renaming a name keeps the sharing.
+        t.add_name(b, &p("e"));
+        t.renamed(&p("e"), &p("f"));
+        assert_eq!(t.entry_ino(&p("f"), Some(77)), b);
+        assert_eq!(t.entry_ino(&p("d/b"), Some(77)), b);
+    }
+
+    #[test]
+    fn a_name_seen_before_its_identity_joins_its_file() {
+        let mut t = Inodes::new();
+        let a = t.entry_ino(&p("a"), Some(5));
+        let early = t.ino_for(&p("b"), None); // e.g. listed with stale attributes
+        assert_ne!(early, a);
+        assert_eq!(t.entry_ino(&p("b"), Some(5)), a, "joins the file's inode once known");
+        assert_eq!(t.path(early), None, "the stand-in inode has no name left");
+    }
+
+    #[test]
+    fn a_deleted_files_identity_isnt_reused() {
+        // Server inode numbers are reused after a delete: a new file with
+        // the old number must not be taken for the deleted one.
+        let mut t = Inodes::new();
+        let old = t.entry_ino(&p("a"), Some(9));
+        t.removed(&p("a"));
+        let new = t.entry_ino(&p("b"), Some(9));
+        assert_ne!(old, new);
+    }
+
+    #[test]
     fn removing_forgets_descendants() {
         let mut t = Inodes::new();
-        let f = t.ino_for(&p("d/f"));
+        let f = t.ino_for_test(&p("d/f"));
         t.removed(&p("d"));
         assert_eq!(t.path(f), None);
         assert_eq!(t.path(ROOT_INO), Some(p("")));

@@ -478,6 +478,34 @@ check "  ...and the server ends with that mode" [ "$(stat -c %a "$E/locked")" = 
 chmod 755 "$M/locked" "$E/locked"
 unmount_fs
 
+echo "== hard links: one file under two names"
+mount_fs hardlinks2
+echo one >"$M/hl-a"
+ln "$M/hl-a" "$M/hl-b"
+echo two >>"$M/hl-a"
+check "a write through one name shows under the other at once" [ "$(cat "$M/hl-b")" = "$(printf 'one\ntwo')" ]
+check "  ...both names are one inode, with 2 links" [ "$(stat -c '%i %h' "$M/hl-a")" = "$(stat -c '%i %h' "$M/hl-b")" -a "$(stat -c %h "$M/hl-b")" = 2 ]
+chmod 600 "$M/hl-b"
+touch -d '2001-02-03 04:05:06' "$M/hl-b"
+check "  ...attribute changes show under both" [ "$(stat -c '%a %Y' "$M/hl-a")" = "$(stat -c '%a %Y' "$M/hl-b")" ]
+rsync -aH "$M/" "$W/rsync-copy/" 2>/dev/null
+check "  ...rsync -aH from the mount keeps the link" [ "$(stat -c %h "$W/rsync-copy/hl-a")" = 2 ]
+exec 7<"$M/hl-a"
+rm "$M/hl-b"
+echo three >>"$M/hl-a"
+check "  ...one name removed: the other has 1 link and reads on" [ "$(stat -c %h "$M/hl-a")" = 1 -a "$(cat <&7 | tail -1)" = three ]
+exec 7<&-
+freeze
+echo offline >"$M/hl-c"
+ln "$M/hl-c" "$M/hl-d"
+echo more >>"$M/hl-d"
+check "  ...offline, a link made before the file ever reached the server works" [ "$(cat "$M/hl-c")" = "$(printf 'offline\nmore')" ]
+thaw
+sync "$M"
+check "  ...and the server has one file under both names" [ "$(stat -c '%i %h' "$E/hl-c")" = "$(stat -c '%i %h' "$E/hl-d")" -a "$(cat "$E/hl-d")" = "$(printf 'offline\nmore')" ]
+check "  ...and the rest of the server's copy is right" [ "$(cat "$E/hl-a")" = "$(printf 'one\ntwo\nthree')" -a ! -e "$E/hl-b" ]
+unmount_fs
+
 echo "== renaming one name of a file onto another"
 mount_fs hardlinks
 echo shared >"$M/hl1"

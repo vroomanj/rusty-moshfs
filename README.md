@@ -100,6 +100,10 @@ then don't wait for the network:
   second Ctrl-C leaves the rest for the next mount; a third exits at once
   (needed if a program still has files open on the mount, which keeps it
   alive). Ctrl-C before the mount is up stops the server and exits.
+- **Hard links** are one file under several names, as on a local disk:
+  one inode to the kernel, one cached content and set of attributes, so a
+  write or chmod through one name shows under the others at once, offline
+  too. A link made before its file reached the server works the same.
 - **Creating, renaming and deleting** (files, directories, symlinks, hard
   links) also happen locally first and join the same queue, whenever the
   cache knows the directory's entries well enough to decide the outcome
@@ -141,7 +145,10 @@ created or changed on the server while yours waited:
 | `mkdir d` | someone made `d` | the two are merged |
 
 "Changed" means the content: a change of permissions, or of the link count,
-doesn't count. Each conflict is logged on the client; once all queued
+doesn't count, and neither do your own earlier changes (the server
+remembers the version each of your changes left a file at, so a change
+made through another name of a hard-linked file, or still on its way back
+to the client, isn't taken for someone else's). Each conflict is logged on the client; once all queued
 changes are uploaded, the affected directories are re-read so the mount
 shows the server's actual state. An upload the server refuses (e.g.
 permission denied, disk full) is logged, and your version is saved in the
@@ -316,10 +323,11 @@ client; default one day).
 
 - Offline, changes in a directory the cache has never listed wait for the
   connection (the cache can't tell whether a name is taken there).
-- Hard links: each name is a separate file to the kernel and the cache, so
-  a write through one name (its content, size, and the link count) shows
-  under the other only after the upload. `scripts/soak.py` finds this at
-  once; run it with `--no-links` to look for anything else.
+- Inode numbers (`st_ino`) are the mount's own: stable while mounted, and
+  shared by every name of a hard-linked file (so `rsync -H`, `cp -a`,
+  `tar` and `du` recognise hard links), but different after remounting
+  (tools that remember them, such as git's index, re-check those files
+  once).
 - Writing to a large file you haven't read downloads it first (see above).
   Files over `--max-cached-file` aren't cached at all, so writes to them
   wait for the server.

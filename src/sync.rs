@@ -20,7 +20,7 @@
 //! After a conflict, the affected directories are re-read from the server
 //! once the queue is empty.
 
-use crate::cache::{now_ms, Cache, Node, Op, Tx};
+use crate::cache::{now_ms, Cache, Node, Op, Tx, LOCAL_INO};
 use crate::client::Rpc;
 use crate::proto::{self, ConflictPolicy, Guard, Kind, Patch, Request, Response, Version};
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
@@ -84,6 +84,11 @@ pub struct Uploader {
     /// finishes while newer ones to its item are still queued must not put
     /// the server's (older) attributes over the newer local ones.
     pending_nodes: Mutex<HashMap<u64, usize>>,
+    /// The same per file (identity: server inode number, or a stand-in),
+    /// for hard links: a change through one name is newer than an answer
+    /// about another. Recorded when queued (an unlink's name is gone from
+    /// the cache by the time it finishes).
+    pending_files: Mutex<PendingFiles>,
     /// Every change with an id up to this one is finished.
     finished: watch::Sender<u64>,
     last_enqueued: AtomicU64,
@@ -101,6 +106,9 @@ pub struct Uploader {
     /// The latest server version seen for each node, including nodes since
     /// deleted locally, whose queued delete still needs it.
     versions: Mutex<HashMap<u64, Version>>,
+    /// The newest server version seen of each server inode, through any of
+    /// its names (see `version_of`).
+    file_versions: Mutex<HashMap<u64, Version>>,
     /// Local path prefix -> where that item really is on the server, after
     /// it had to go under a conflict name. Applied to later changes.
     redirects: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
@@ -112,6 +120,24 @@ pub struct Uploader {
     applied_at: Mutex<HashMap<Vec<u8>, std::time::Instant>>,
     /// The same for changes to names, which also affect everything below.
     names_applied_at: Mutex<HashMap<Vec<u8>, std::time::Instant>>,
+}
+
+#[derive(Default)]
+struct PendingFiles {
+    counts: HashMap<u64, usize>,
+    /// Queued change -> the files it concerns.
+    by_op: HashMap<u64, Vec<u64>>,
+    /// Stand-in identity -> the server inode number it turned out to be.
+    aliases: HashMap<u64, u64>,
+}
+
+impl PendingFiles {
+    fn resolve(&self, mut file: u64) -> u64 {
+        while let Some(&real) = self.aliases.get(&file) {
+            file = real;
+        }
+        file
+    }
 }
 
 /// The queue between `push` and the dispatcher. New changes are handed over
@@ -137,8 +163,8 @@ impl Uploader {
         let mut pending_names = HashMap::new();
         let mut pending_nodes: HashMap<u64, usize> = HashMap::new();
         for (_, op) in &queued {
-            if op_node(op) != 0 {
-                *pending_nodes.entry(op_node(op)).or_insert(0) += 1;
+            for n in op_nodes(op) {
+                *pending_nodes.entry(n).or_insert(0) += 1;
             }
             for p in op.path_slices() {
                 count_in(&mut pending, p);
@@ -161,6 +187,7 @@ impl Uploader {
             pending: Mutex::new(pending),
             pending_names: Mutex::new(pending_names),
             pending_nodes: Mutex::new(pending_nodes),
+            pending_files: Mutex::new(PendingFiles::default()),
             finished: watch::channel(finished_upto).0,
             last_enqueued: AtomicU64::new(last),
             replay_upto: last,
@@ -172,6 +199,7 @@ impl Uploader {
                 ops: if queued.len() <= UNLOADED_MAX { queued.into_iter().collect() } else { VecDeque::new() },
             }),
             versions: Mutex::new(HashMap::new()),
+            file_versions: Mutex::new(HashMap::new()),
             redirects: Mutex::new(Vec::new()),
             resync: Mutex::new(HashSet::new()),
             applied_at: Mutex::new(HashMap::new()),
@@ -274,8 +302,26 @@ impl Uploader {
             count_in(&mut names, p);
         }
         drop(names);
-        if op_node(&op) != 0 {
-            *self.pending_nodes.lock().unwrap().entry(op_node(&op)).or_insert(0) += 1;
+        {
+            let mut nodes = self.pending_nodes.lock().unwrap();
+            for n in op_nodes(&op) {
+                *nodes.entry(n).or_insert(0) += 1;
+            }
+        }
+        let mut files: Vec<u64> = op_nodes(&op)
+            .into_iter()
+            .filter_map(|n| self.cache.get_by_nid(n))
+            .filter(|(_, n)| n.attr.kind != Kind::Dir && n.attr.ino != 0)
+            .map(|(_, n)| n.attr.ino)
+            .collect();
+        files.dedup();
+        if !files.is_empty() {
+            let mut pf = self.pending_files.lock().unwrap();
+            let files: Vec<u64> = files.into_iter().map(|f| pf.resolve(f)).collect();
+            for &f in &files {
+                *pf.counts.entry(f).or_insert(0) += 1;
+            }
+            pf.by_op.insert(id, files);
         }
         // Still holding `pending`, so changes arrive here in queue order.
         let mut unloaded = self.unloaded.lock().unwrap();
@@ -497,6 +543,16 @@ impl Uploader {
             if let Some(v) = self.version_of(nid).filter(|v| v.ino != 0) {
                 keys.push(format!("\0ino/{}", v.ino).into_bytes());
             }
+            // Also the file's identity in the cache, which every name of it
+            // shares even before the server has it (a stand-in then): a
+            // change through one name must not overtake one through another
+            // (an unlink would expect the version before an upload).
+            if let Some(ino) = self.cache.get_by_nid(nid).map(|(_, n)| n.attr.ino).filter(|&i| i != 0) {
+                let key = format!("\0ino/{ino}").into_bytes();
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
         }
         keys
     }
@@ -506,10 +562,20 @@ impl Uploader {
         if nid == 0 {
             return None;
         }
-        self.cache
+        let known = self
+            .cache
             .get_by_nid(nid)
             .and_then(|(_, n)| n.version)
-            .or_else(|| self.versions.lock().unwrap().get(&nid).copied())
+            .or_else(|| self.versions.lock().unwrap().get(&nid).copied())?;
+        // Our own changes through another name of the same file (a hard
+        // link: one server inode) may have moved it on since: the newest
+        // version of the file seen is the one to expect. (ctime moves on
+        // with every change.)
+        let file = self.file_versions.lock().unwrap().get(&known.ino).copied();
+        Some(match file {
+            Some(f) if f.ctime > known.ctime => f,
+            _ => known,
+        })
     }
 
     /// Where a local path is on the server, after any redirects.
@@ -820,7 +886,16 @@ impl Uploader {
         // the cache's).
         let newer: Vec<bool> = {
             let nodes = self.pending_nodes.lock().unwrap();
-            batch.iter().map(|(_, op, ..)| nodes.get(&op_node(op)).is_some_and(|&n| n > 1)).collect()
+            let pf = self.pending_files.lock().unwrap();
+            batch
+                .iter()
+                .map(|(id, op, ..)| {
+                    op_nodes(op).iter().any(|n| nodes.get(n).is_some_and(|&c| c > 1))
+                        || pf.by_op.get(id).is_some_and(|files| {
+                            files.iter().any(|&f| pf.counts.get(&pf.resolve(f)).is_some_and(|&c| c > 1))
+                        })
+                })
+                .collect()
         };
         self.cache.write(|tx| {
             for (((id, op, prepared, done), waiter), newer) in batch.iter().zip(&waiters).zip(&newer) {
@@ -830,11 +905,24 @@ impl Uploader {
         {
             let mut nodes = self.pending_nodes.lock().unwrap();
             for (_, op, ..) in &batch {
-                let node = op_node(op);
-                if let Some(n) = nodes.get_mut(&node) {
-                    *n -= 1;
-                    if *n == 0 {
-                        nodes.remove(&node);
+                for node in op_nodes(op) {
+                    if let Some(n) = nodes.get_mut(&node) {
+                        *n -= 1;
+                        if *n == 0 {
+                            nodes.remove(&node);
+                        }
+                    }
+                }
+            }
+            let mut pf = self.pending_files.lock().unwrap();
+            for (id, ..) in &batch {
+                for f in pf.by_op.remove(id).unwrap_or_default() {
+                    let f = pf.resolve(f);
+                    if let Some(n) = pf.counts.get_mut(&f) {
+                        *n -= 1;
+                        if *n == 0 {
+                            pf.counts.remove(&f);
+                        }
                     }
                 }
             }
@@ -887,7 +975,8 @@ impl Uploader {
             ) => match conflict {
                 None => {
                     self.note_version(*node, attr.version());
-                    self.update_other_links(tx, *node, path, attr);
+                    self.adopt_server_ino(tx, *node, path, attr.ino);
+                    self.update_other_links(tx, *node, path, attr, Some(*object), newer);
                     self.update_node(tx, *node, path, |n| {
                         n.version = Some(attr.version());
                         n.fetched_at = now_ms();
@@ -1011,27 +1100,64 @@ impl Uploader {
 
     /// Other names of the same file (hard links) changed too: their link
     /// count, times, and maybe content.
-    fn update_other_links(&self, tx: &Tx<'_>, nid: u64, path: &[u8], attr: &proto::Attr) {
+    /// A file linked before it reached the server has a stand-in identity
+    /// (cache::LOCAL_INO) under all its names; once the server tells its
+    /// inode number, they all take it, so they stay one file.
+    fn adopt_server_ino(&self, tx: &Tx<'_>, nid: u64, path: &[u8], server_ino: u64) {
+        let known = if nid != 0 { tx.get_by_nid(nid).map(|(_, n)| n) } else { tx.get(path) };
+        if let Some(stand_in) = known.map(|n| n.attr.ino).filter(|&i| i & LOCAL_INO != 0 && i != server_ino) {
+            if server_ino != 0 {
+                tx.update_by_ino(stand_in, 0, |n| n.attr.ino = server_ino);
+                // (A leaf lock: never held while taking another.)
+                let mut pf = self.pending_files.lock().unwrap();
+                pf.aliases.insert(stand_in, server_ino);
+                if let Some(n) = pf.counts.remove(&stand_in) {
+                    *pf.counts.entry(server_ino).or_insert(0) += n;
+                }
+            }
+        }
+    }
+
+    /// Other names of the same file (hard links) changed too: their link
+    /// count, times, and maybe content. `uploaded`: the content just
+    /// uploaded, which names sharing it now have on the server too.
+    fn update_other_links(
+        &self,
+        tx: &Tx<'_>,
+        nid: u64,
+        path: &[u8],
+        attr: &proto::Attr,
+        uploaded: Option<u64>,
+        newer: bool,
+    ) {
         if attr.kind != Kind::File || attr.nlink < 2 {
             return;
         }
         let this = if nid != 0 { nid } else { tx.get(path).map_or(0, |n| n.nid) };
         tx.update_by_ino(attr.ino, this, |n| {
-            if n.dirty {
+            if uploaded.is_some() && n.object == uploaded {
+                n.dirty = false; // the same content, now on the server
+            } else if n.dirty {
                 n.version = Some(attr.version());
                 return;
-            }
-            if !n.version.is_some_and(|v| v.same_content(&attr.version())) {
+            } else if !n.version.is_some_and(|v| v.same_content(&attr.version())) {
                 n.object = None; // written through the other name: refetch
             }
             n.version = Some(attr.version());
-            n.attr = attr.clone();
+            n.attr = merge_attrs(&n.attr, attr, false, newer);
         });
     }
 
     fn note_version(&self, nid: u64, version: Version) {
         if nid != 0 {
             self.versions.lock().unwrap().insert(nid, version);
+        }
+        if version.ino != 0 {
+            let mut files = self.file_versions.lock().unwrap();
+            let newer = files.get(&version.ino).is_none_or(|v| version.ctime >= v.ctime);
+            if newer {
+                files.insert(version.ino, version);
+            }
         }
     }
 
@@ -1050,6 +1176,8 @@ impl Uploader {
     fn queue_emptied(&self) {
         self.redirects.lock().unwrap().clear();
         self.versions.lock().unwrap().clear();
+        self.file_versions.lock().unwrap().clear();
+        self.pending_files.lock().unwrap().aliases.clear();
         // Taken out first: the resync lock is taken inside transactions, so
         // it must not be held while starting one.
         let resync: Vec<Vec<u8>> = self.resync.lock().unwrap().drain().collect();
@@ -1075,8 +1203,10 @@ impl Uploader {
         };
         if let Some(a) = attr {
             self.note_version(node, a.version());
+            let path = op.paths().last().cloned().unwrap_or_default();
+            self.adopt_server_ino(tx, node, &path, a.ino);
             if !matches!(request, Request::Rename { .. }) {
-                self.update_other_links(tx, node, op.paths().last().map_or(&b""[..], |p| p.as_slice()), a);
+                self.update_other_links(tx, node, &path, a, None, newer);
             }
         }
         // Server attributes for a node, keeping what's newer locally.
@@ -1141,7 +1271,9 @@ impl Uploader {
                 self.note_version(other, a.version());
                 tx.update_by_nid(other, |n| {
                     n.version = Some(a.version());
-                    n.attr.nlink = a.nlink;
+                    if !newer {
+                        n.attr.nlink = a.nlink; // (else ours is newer: see merge_attrs)
+                    }
                 });
             }
             (Request::Rename { flags, .. }, Some(a)) => {
@@ -1213,11 +1345,15 @@ fn names_changed(op: &Op) -> Vec<&[u8]> {
     }
 }
 
-/// The item a queued change is about (0 for none).
-fn op_node(op: &Op) -> u64 {
-    match op {
-        Op::Store { node, .. } | Op::Request { node, .. } => *node,
-    }
+/// The items a queued change concerns: its own, and for a link or a
+/// rename the other one (the link's source, the file a rename replaces),
+/// whose link count it changes. (0s left out.)
+fn op_nodes(op: &Op) -> Vec<u64> {
+    let (node, other) = match op {
+        Op::Store { node, .. } => (*node, 0),
+        Op::Request { node, other, .. } => (*node, *other),
+    };
+    [node, other].into_iter().filter(|&n| n != 0).collect()
 }
 
 /// The server's attributes for an item after one of our changes, keeping
@@ -1235,6 +1371,7 @@ fn merge_attrs(local: &proto::Attr, server: &proto::Attr, dirty: bool, newer: bo
         a.mtime = local.mtime;
     }
     if newer {
+        a.nlink = local.nlink; // links made or removed here, not there yet
         a.perm = local.perm;
         a.uid = local.uid;
         a.gid = local.gid;

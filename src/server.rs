@@ -174,6 +174,12 @@ struct State {
     sequenced_replies: AtomicU64,
     /// Whether a client has ever connected (authenticated).
     ever_connected: std::sync::atomic::AtomicBool,
+    /// The version each inode was left at by this session's own last change
+    /// to it. A client's idea of a file's version can lag behind its own
+    /// changes (made through another name of the file, or still on their
+    /// way back); a file still at our own last version wasn't changed by
+    /// anyone else since, so expectations about it are met (see `ours`).
+    own_versions: Mutex<HashMap<u64, Version>>,
     /// Ordered requests waiting for their turn; one thread runs them.
     ordered: Mutex<OrderedQueue>,
     ordered_ready: std::sync::Condvar,
@@ -238,6 +244,7 @@ async fn serve(
         drop_reply_every,
         sequenced_replies: AtomicU64::new(0),
         ever_connected: std::sync::atomic::AtomicBool::new(false),
+        own_versions: Mutex::new(HashMap::new()),
         ordered: Mutex::new(OrderedQueue { next: 1, waiting: std::collections::BTreeMap::new() }),
         ordered_ready: std::sync::Condvar::new(),
         staging: staging.clone(),
@@ -499,10 +506,29 @@ impl State {
             ),
             other => format!("{other:?}").chars().take(90).collect(),
         });
+        // Only changes count as ours, not lookups (a Stat of a file someone
+        // else just changed must not make their version look like ours).
+        let changes = matches!(
+            request,
+            Request::SetAttr { .. }
+                | Request::Mkdir { .. }
+                | Request::Mknod { .. }
+                | Request::Symlink { .. }
+                | Request::Link { .. }
+                | Request::Rename { .. }
+                | Request::CreateFile { .. }
+                | Request::Commit { .. }
+        );
         let response = match self.dispatch(request) {
             Ok(response) => response,
             Err(e) => Response::Err(e.raw_os_error().unwrap_or(libc::EIO)),
         };
+        match &response {
+            Response::Attr(a) | Response::Committed { attr: a, .. } if changes && a.ino != 0 => {
+                self.own_versions.lock().unwrap().insert(a.ino, a.version());
+            }
+            _ => {}
+        }
         if let Some(t) = trace {
             let outcome = match &response {
                 Response::Err(e) => format!("errno {e}"),
@@ -616,7 +642,8 @@ impl State {
             Request::Unlink { path, expect } => {
                 let path = self.resolve_entry(&path)?;
                 if let Some(expect) = expect {
-                    if !attr_of(&fs::symlink_metadata(&path)?).version().same_content(&expect) {
+                    let current = attr_of(&fs::symlink_metadata(&path)?).version();
+                    if !current.same_content(&expect) && !self.ours(&current) {
                         return Err(io::Error::from_raw_os_error(libc::ESTALE));
                     }
                 }
@@ -633,7 +660,7 @@ impl State {
                     Guard::Absent if flags & libc::RENAME_EXCHANGE == 0 => flags |= libc::RENAME_NOREPLACE,
                     Guard::Absent => {}
                     Guard::Version(expect) => match fs::symlink_metadata(self.resolve(&to)?) {
-                        Ok(m) if !attr_of(&m).version().same_content(&expect) => {
+                        Ok(m) if !attr_of(&m).version().same_content(&expect) && !self.ours(&attr_of(&m).version()) => {
                             return Err(io::Error::from_raw_os_error(libc::ESTALE))
                         }
                         _ => {} // as expected, or gone meanwhile: nothing to clobber
@@ -729,6 +756,12 @@ impl State {
         })
     }
 
+    /// Whether `current` is still the version this session's own last change
+    /// left the file at (so nobody else changed it since).
+    fn ours(&self, current: &Version) -> bool {
+        self.own_versions.lock().unwrap().get(&current.ino).is_some_and(|v| v.same_content(current))
+    }
+
     /// Write a new content for `path` if it is still at version `base`; see
     /// `Request::Commit`.
     #[allow(clippy::too_many_arguments)]
@@ -750,7 +783,7 @@ impl State {
             Err(e) => return Err(e),
         };
         let unchanged_since_base = match (&current, base) {
-            (Some(m), Some(base)) => attr_of(m).version().same_content(&base),
+            (Some(m), Some(base)) => attr_of(m).version().same_content(&base) || self.ours(&attr_of(m).version()),
             (None, None) => true,
             _ => false,
         };

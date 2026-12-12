@@ -921,7 +921,8 @@ impl Cached {
             st.file = file;
             drop(st);
             if let Some(path) = path {
-                self.cache.update(path, |n| n.object = Some(new));
+                // Under every name of the file (hard links share it).
+                self.cache.update_file(path, |n| n.object = Some(new));
             }
             self.cache.unpin(old);
         }
@@ -935,7 +936,7 @@ impl Cached {
             let id = st.id;
             drop(st);
             let Some(path) = path else { return }; // deleted while open
-            self.cache.update(path, |n| {
+            self.cache.update_file(path, |n| {
                 n.dirty = true;
                 n.object = Some(id);
             });
@@ -1134,6 +1135,10 @@ impl Cached {
             (None, _) => Request::SyncPath { path: None },
         };
         self.rpc.call(durable).await?;
+        // And record on this disk that those changes are done, so a crash
+        // now doesn't make the next mount send them again.
+        let cache = self.cache.clone();
+        let _ = tokio::task::spawn_blocking(move || cache.flush()).await;
         if trace {
             say!("moshfs: [trace] {:.3} fsync done", now_ms() as f64 / 1000.0);
         }
@@ -1215,11 +1220,20 @@ impl Cached {
                         mtime: None,
                     };
                     self.up.enqueue_setattr(Op::Request { request, node: node.nid, other: 0 });
-                    self.cache.update(path, |n| n.attr.size = size);
+                    self.cache.update_file(path, |n| n.attr.size = size);
                 }
             }
         }
 
+        // "Now" is our clock's now, sent as such: the server's own clock
+        // would differ, and our copy must match the server's file exactly
+        // (an upload's mtime comes from our clock too).
+        let now = now_secs();
+        let at_now = |t: SetTime| match t {
+            SetTime::Now => SetTime::At(now.0, now.1),
+            t => t,
+        };
+        let (atime, mtime) = (atime.map(at_now), mtime.map(at_now));
         if mode.is_some() || uid.is_some() || gid.is_some() || atime.is_some() || mtime.is_some() {
             // Keep the cached copy's mtime in step, since an upload sets the
             // server's mtime from it.
@@ -1233,8 +1247,8 @@ impl Cached {
             }
             let request = Request::SetAttr { path: path.to_vec(), fh: None, mode, uid, gid, size: None, atime, mtime };
             self.up.enqueue_setattr(Op::Request { request, node: node.nid, other: 0 });
-            let now = now_secs();
-            self.cache.update(path, |n| {
+            // One file under every name: hard links share their attributes.
+            self.cache.update_file(path, |n| {
                 if let Some(m) = mode {
                     n.attr.perm = (m & 0o7777) as u16;
                 }
@@ -1411,27 +1425,36 @@ impl Cached {
         if self.cache.get(to).is_some() {
             return Err(libc::EEXIST);
         }
-        // The new name has the same content as the source as it is now
-        // (including writes not yet uploaded): give it its own copy, so it
-        // reads correctly at once and offline. (Later writes through one
-        // name aren't mirrored to the other in the cache.)
+        // The new name is the same file as the source: one content (writes
+        // through either name show under both at once, and offline) and
+        // one set of attributes. A file not on the server yet has no
+        // server inode number to identify it by: its names share a
+        // stand-in until the server's answer replaces it.
+        if source.attr.ino == 0 {
+            let stand_in = crate::cache::LOCAL_INO | source.nid;
+            self.cache.update(from, |n| n.attr.ino = stand_in);
+        }
+        self.cache.update_file(from, |n| n.attr.nlink += 1);
+        let source = self.cache.get(from).ok_or(libc::ENOENT)?;
         let mut attr = source.attr.clone();
-        let mut object = None;
-        if let Some(id) = source.object.filter(|&id| self.cache.blocks(id).is_none()) {
+        if let Some(id) = source.object.filter(|_| source.dirty) {
+            // Written, not uploaded yet: the content file has the size.
             if let Ok(m) = std::fs::metadata(self.cache.object_path(id)) {
                 attr.size = m.len();
                 attr.blocks = m.blocks();
                 attr.mtime = (m.mtime(), m.mtime_nsec() as u32);
             }
-            if let Ok((copy, _)) = self.cache.copy_object(id) {
-                self.cache.set_object_size(copy, attr.size);
-                object = Some(copy);
-            }
         }
-        attr.nlink += 1;
-        let node = Node { nid: 0, attr: attr.clone(), version: None, fetched_at: now_ms(), listing: false, object, dirty: false };
+        let node = Node {
+            nid: 0,
+            attr: source.attr.clone(),
+            version: source.version,
+            fetched_at: now_ms(),
+            listing: false,
+            object: source.object,
+            dirty: source.dirty,
+        };
         let nid = self.cache.put(to, &node);
-        self.cache.update(from, |n| n.attr.nlink += 1);
         self.up.enqueue(Op::Request { request, node: nid, other: source.nid });
         Ok(attr)
     }
@@ -1442,13 +1465,17 @@ impl Cached {
             return Err(libc::EISDIR);
         }
         // Only delete the server's file if it's still the version we know
-        // (for one created here and not yet on the server, the uploader
-        // fills that in once it is).
+        // (or our own changes since; the server tells those apart). For one
+        // not on the server yet, the uploader fills that in once it is.
         let request = Request::Unlink { path: path.to_vec(), expect: node.version };
         // An upload of this file may still be queued; it needs the version.
         self.up.remember_version(node.nid, node.version);
-        self.cache.remove_tree(path);
+        // Queued while the name is still in the cache: the uploader notes
+        // which file it concerns (see Uploader::pending_files).
         self.up.enqueue(Op::Request { request, node: node.nid, other: 0 });
+        // Its other names (hard links) have one link less.
+        self.cache.update_file(path, |n| n.attr.nlink = n.attr.nlink.saturating_sub(1));
+        self.cache.remove_tree(path);
         Ok(())
     }
 
@@ -1536,14 +1563,19 @@ impl Cached {
         if let Some(t) = target.as_ref().filter(|_| !exchange) {
             // The replaced file leaves the cache; queued uploads of it don't.
             self.up.remember_version(t.nid, t.version);
+            // Its other names (hard links) have one link less.
+            if t.attr.kind != Kind::Dir {
+                self.cache.update_file(to, |n| n.attr.nlink = n.attr.nlink.saturating_sub(1));
+            }
         }
+        // Queued before the replaced item leaves the cache (see unlink).
+        let request = Request::Rename { from: from.to_vec(), to: to.to_vec(), flags, to_guard };
+        self.up.enqueue(Op::Request { request, node: source.nid, other: target.map_or(0, |t| t.nid) });
         if exchange {
             self.cache.exchange_trees(from, to);
         } else {
             self.cache.rename_tree(from, to);
         }
-        let request = Request::Rename { from: from.to_vec(), to: to.to_vec(), flags, to_guard };
-        self.up.enqueue(Op::Request { request, node: source.nid, other: target.map_or(0, |t| t.nid) });
         Ok(true)
     }
 

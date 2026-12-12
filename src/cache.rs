@@ -15,7 +15,7 @@
 //! ("frozen"); later writes go to a copy, so uploads never see a file change
 //! underneath them.
 
-use crate::proto::{self, Attr, Patch, Request, Version};
+use crate::proto::{self, Attr, Kind, Patch, Request, Version};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -258,6 +258,12 @@ fn parent_of(path: &[u8]) -> Option<Vec<u8>> {
         None => Vec::new(),
     })
 }
+
+/// A file linked before it reached the server has no server inode number
+/// yet: its names share this stand-in (the high bit and a node id) until
+/// the server's answer replaces it. Server inode numbers don't use the
+/// high bit.
+pub const LOCAL_INO: u64 = 1 << 63;
 
 /// Changes are written to disk this long after the first one, together
 /// (sooner when someone waits for them: fsync, sync, unmount).
@@ -923,6 +929,11 @@ impl Cache {
         self.write(|tx| tx.update(path, f))
     }
 
+    /// See `Tx::update_file`.
+    pub fn update_file(&self, path: &[u8], f: impl Fn(&mut Node)) -> bool {
+        self.write(|tx| tx.update_file(path, f))
+    }
+
     /// The cached children of `path`: (name, node), by name.
     pub fn children(&self, path: &[u8]) -> Vec<(Vec<u8>, Node)> {
         let mem = self.mem();
@@ -1299,6 +1310,13 @@ impl Tx<'_> {
         self.mem.borrow().open.contains_key(&id)
     }
 
+    /// The node with this nid, and where it is now.
+    pub fn get_by_nid(&self, nid: u64) -> Option<(Vec<u8>, Node)> {
+        let mem = self.mem.borrow();
+        let path = mem.by_nid.get(&nid)?;
+        Some((path.clone(), mem.nodes.get(path)?.clone()))
+    }
+
     /// Store a node at `path`; returns its nid (assigning one if it had none).
     pub fn put(&self, path: &[u8], node: &Node) -> u64 {
         self.mem.borrow_mut().put(path, node.clone(), &mut self.unlink.borrow_mut())
@@ -1332,6 +1350,27 @@ impl Tx<'_> {
     /// Read-modify-write one node; returns false if it isn't cached.
     pub fn update(&self, path: &[u8], f: impl FnOnce(&mut Node)) -> bool {
         self.mem.borrow_mut().update(path, f, &mut self.unlink.borrow_mut())
+    }
+
+    /// `update` for the file at `path` under every name it has (hard links:
+    /// the nodes with its identity in `attr.ino`; a directory has one name).
+    pub fn update_file(&self, path: &[u8], f: impl Fn(&mut Node)) -> bool {
+        let mut mem = self.mem.borrow_mut();
+        let Some(node) = mem.nodes.get(path) else { return false };
+        let (nid, ino, dir) = (node.nid, node.attr.ino, node.attr.kind == Kind::Dir);
+        let mut unlink = self.unlink.borrow_mut();
+        mem.update(path, &f, &mut unlink);
+        if ino != 0 && !dir {
+            let others: Vec<Vec<u8>> = mem
+                .by_ino
+                .get(&ino)
+                .map(|nids| nids.iter().filter(|&&n| n != nid).filter_map(|n| mem.by_nid.get(n).cloned()).collect())
+                .unwrap_or_default();
+            for other in others {
+                mem.update(&other, &f, &mut unlink);
+            }
+        }
+        true
     }
 
     /// Like `update`, but also for a path not cached yet: `f` gets the node

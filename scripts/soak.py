@@ -413,6 +413,10 @@ class Soak:
                 self.history.append("(server thawed)")
                 self.mount.thaw()
             self.random_op()
+            if self.args.check_every and (i + 1) % self.args.check_every == 0 and frozen_at <= i < thaw_at:
+                pass  # (offline: keep it cheap)
+            elif self.args.check_every and (i + 1) % self.args.check_every == 0:
+                self.compare(f"the mount (checked after operation {self.ops_done})", self.M, skip=(SERVER_ONLY,))
             if self.args.pace:
                 time.sleep(self.args.pace / 1000)
         if fault == "offline" and thaw_at >= ops:
@@ -455,6 +459,8 @@ def main():
     ap.add_argument("--drop", type=int, default=0, help="the server drops 1 in N replies")
     ap.add_argument("--keep", action="store_true", help="keep the directories even on success")
     ap.add_argument("--no-links", action="store_true", help="make no hard links")
+    ap.add_argument("--check-every", type=int, default=0,
+                    help="also compare the trees after every N operations (finds the first one that differs)")
     ap.add_argument("--pace", type=float, default=0, help="milliseconds to wait between operations "
                     "(lets attributes expire mid-round, as on a slow or busy machine)")
     ap.add_argument("--allow-unsearchable", action="store_true",
