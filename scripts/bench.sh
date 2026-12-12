@@ -26,6 +26,11 @@ MOSHFS_TEST_LATENCY_MS=${LATENCY:-0} "$BIN" mount --local --cache-dir "$W/cache"
     "$@" "$E" "$M" >"$W/log" 2>&1 &
 CLIENT=$!
 for _ in $(seq 50); do findmnt "$M" >/dev/null && break; sleep 0.2; done
+if ! findmnt "$M" >/dev/null; then
+    echo "mount failed:"
+    cat "$W/log"
+    exit 1
+fi
 
 t() {
     local t0=$EPOCHREALTIME

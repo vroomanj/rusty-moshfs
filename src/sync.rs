@@ -20,11 +20,12 @@
 //! After a conflict, the affected directories are re-read from the server
 //! once the queue is empty.
 
-use crate::cache::{now_ms, Cache, Node, Op};
+use crate::cache::{now_ms, Cache, Node, Op, Tx};
 use crate::client::Rpc;
 use crate::proto::{self, ConflictPolicy, Guard, Kind, Patch, Request, Response, Version};
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
-use std::collections::{HashMap, HashSet};
+use futures_util::FutureExt;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,6 +43,13 @@ const STAGE_PARALLEL: usize = 4;
 /// How many queued changes to consider at once when looking for ones that
 /// can go ahead of a change that has to wait.
 const LOOKAHEAD: usize = 1024;
+/// Finished changes recorded in the cache together, in one transaction (as
+/// many as have completed, up to this many). Larger batches commit less
+/// often but hold the cache's lock longer, delaying file operations.
+const FINISH_BATCH: usize = 32;
+/// Queued changes handed to the dispatcher in memory at most; beyond this
+/// it reads them from the cache (bounding memory for a huge backlog).
+const UNLOADED_MAX: usize = 100_000;
 
 /// How a change ended, beyond the server's answer.
 struct Done {
@@ -77,9 +85,9 @@ pub struct Uploader {
     /// Changes with an id up to this one were queued by an earlier mount.
     replay_upto: u64,
     window: usize,
-    /// The last queued change loaded by the dispatcher. Changes after it may
+    /// Changes queued but not yet loaded by the dispatcher. Changes after
     /// still be merged (attribute changes) without anyone noticing.
-    loaded: Mutex<u64>,
+    unloaded: Mutex<Unloaded>,
     /// The next place in the server's order. Taken when a change is ready
     /// to be applied (an upload: once its data is staged), so a big upload
     /// doesn't hold up unrelated changes behind it. Related changes are
@@ -102,6 +110,20 @@ pub struct Uploader {
     applied_at: Mutex<HashMap<Vec<u8>, std::time::Instant>>,
     /// The same for changes to names, which also affect everything below.
     names_applied_at: Mutex<HashMap<Vec<u8>, std::time::Instant>>,
+}
+
+/// The queue between `push` and the dispatcher. New changes are handed over
+/// here in memory, so the dispatcher doesn't read back from the cache what
+/// was just written to it; the cache's copy is for surviving a restart.
+struct Unloaded {
+    /// The last change the dispatcher has taken. Changes after it may still
+    /// be merged (attribute changes) without anyone noticing.
+    loaded: u64,
+    /// Every queued change after `loaded`, in order, if `complete`.
+    ops: VecDeque<(u64, Op)>,
+    /// Whether `ops` is the whole rest of the queue. If not (too many piled
+    /// up), the dispatcher reads them from the cache until it catches up.
+    complete: bool,
 }
 
 impl Uploader {
@@ -137,7 +159,11 @@ impl Uploader {
             replay_upto: last,
             window: window.clamp(1, 192),
             next_order: AtomicU64::new(1),
-            loaded: Mutex::new(finished_upto),
+            unloaded: Mutex::new(Unloaded {
+                loaded: finished_upto,
+                complete: queued.len() <= UNLOADED_MAX,
+                ops: if queued.len() <= UNLOADED_MAX { queued.into_iter().collect() } else { VecDeque::new() },
+            }),
             own_dir_changes: Mutex::new(HashSet::new()),
             versions: Mutex::new(HashMap::new()),
             redirects: Mutex::new(Vec::new()),
@@ -164,31 +190,42 @@ impl Uploader {
             return self.enqueue(op);
         };
         {
-            // Holding `loaded` keeps the dispatcher from taking it meanwhile.
-            let loaded = self.loaded.lock().unwrap();
-            let last = self.cache.last_op_id();
-            if last > *loaded {
-                if let Some(Op::Request { request: Request::SetAttr { path: p, fh, mode: m, uid: u, gid: g, size: s, atime: a, mtime: t }, node: n, other }) =
-                    self.cache.op(last)
-                {
-                    if p == *path && n == *node {
-                        let merged = Op::Request {
-                            request: Request::SetAttr {
-                                path: p,
-                                fh,
-                                mode: mode.or(m),
-                                uid: uid.or(u),
-                                gid: gid.or(g),
-                                size: size.or(s),
-                                atime: atime.or(a),
-                                mtime: mtime.or(t),
-                            },
-                            node: n,
-                            other,
-                        };
-                        self.cache.replace_op(last, &merged);
-                        return last;
+            // Holding `pending` keeps any other change from being queued
+            // meanwhile (as `push` does), and holding `unloaded` keeps the
+            // dispatcher from taking the last one.
+            let _pending = self.pending.lock().unwrap();
+            let mut unloaded = self.unloaded.lock().unwrap();
+            let last = if unloaded.complete {
+                unloaded.ops.back().map(|(id, op)| (*id, op.clone()))
+            } else {
+                let last = self.cache.last_op_id();
+                (last > unloaded.loaded).then(|| self.cache.op(last).map(|op| (last, op))).flatten()
+            };
+            if let Some((
+                last,
+                Op::Request { request: Request::SetAttr { path: p, fh, mode: m, uid: u, gid: g, size: s, atime: a, mtime: t }, node: n, other },
+            )) = last
+            {
+                if p == *path && n == *node {
+                    let merged = Op::Request {
+                        request: Request::SetAttr {
+                            path: p,
+                            fh,
+                            mode: mode.or(m),
+                            uid: uid.or(u),
+                            gid: gid.or(g),
+                            size: size.or(s),
+                            atime: atime.or(a),
+                            mtime: mtime.or(t),
+                        },
+                        node: n,
+                        other,
+                    };
+                    self.cache.replace_op(last, &merged);
+                    if let Some(back) = unloaded.ops.back_mut().filter(|(id, _)| *id == last) {
+                        back.1 = merged;
                     }
+                    return last;
                 }
             }
         }
@@ -229,6 +266,19 @@ impl Uploader {
         let mut names = self.pending_names.lock().unwrap();
         for p in names_changed(op) {
             *names.entry(p).or_insert(0) += 1;
+        }
+        drop(names);
+        // Still holding `pending`, so changes arrive here in queue order.
+        let mut unloaded = self.unloaded.lock().unwrap();
+        // (The dispatcher may have read it from the cache already.)
+        if unloaded.complete && id > unloaded.loaded {
+            if unloaded.ops.len() < UNLOADED_MAX {
+                unloaded.ops.push_back((id, op.clone()));
+            } else {
+                // Too many waiting: leave them to be read from the cache.
+                unloaded.ops.clear();
+                unloaded.complete = false;
+            }
         }
         id
     }
@@ -351,13 +401,30 @@ impl Uploader {
         loop {
             // Only look at the queue if something was added since.
             {
-                let mut loaded = self.loaded.lock().unwrap();
-                if held.len() < LOOKAHEAD && self.last_enqueued.load(Ordering::SeqCst) > *loaded {
-                    for (id, op) in self.cache.ops_after(*loaded, LOOKAHEAD - held.len()) {
-                        *loaded = id;
-                        let keys = self.relation_keys(&op);
-                        held.push((id, op, keys));
+                let mut unloaded = self.unloaded.lock().unwrap();
+                let mut taken = Vec::new();
+                if unloaded.complete {
+                    while held.len() + taken.len() < LOOKAHEAD {
+                        let Some((id, op)) = unloaded.ops.pop_front() else { break };
+                        unloaded.loaded = id;
+                        taken.push((id, op));
                     }
+                } else if held.len() < LOOKAHEAD && self.last_enqueued.load(Ordering::SeqCst) > unloaded.loaded {
+                    taken = self.cache.ops_after(unloaded.loaded, LOOKAHEAD - held.len());
+                    if let Some((id, _)) = taken.last() {
+                        unloaded.loaded = *id;
+                    }
+                    // Caught up: from now on `push` hands changes over again.
+                    // (One queued meanwhile and not read has a higher id
+                    // than `loaded`, so `push` will still add it.)
+                    if self.last_enqueued.load(Ordering::SeqCst) <= unloaded.loaded {
+                        unloaded.complete = true;
+                    }
+                }
+                drop(unloaded);
+                for (id, op) in taken {
+                    let keys = self.relation_keys(&op);
+                    held.push((id, op, keys));
                 }
             }
             // Dispatch in queue order, skipping changes related to one in
@@ -391,9 +458,20 @@ impl Uploader {
                 });
             }
             tokio::select! {
-                Some((id, op, prepared, done)) = inflight.next(), if !inflight.is_empty() => {
-                    inflight_paths.remove(&id);
-                    self.finish(id, op, prepared, done);
+                Some(first) = inflight.next(), if !inflight.is_empty() => {
+                    // Finish whatever else has completed too, in one go: the
+                    // cache records them all in one transaction.
+                    let mut batch = vec![first];
+                    while batch.len() < FINISH_BATCH {
+                        match inflight.next().now_or_never() {
+                            Some(Some(next)) => batch.push(next),
+                            _ => break,
+                        }
+                    }
+                    for (id, ..) in &batch {
+                        inflight_paths.remove(id);
+                    }
+                    self.finish_batch(batch);
                 }
                 _ = self.wake.notified() => {}
             }
@@ -721,11 +799,68 @@ impl Uploader {
     }
 
     /// Record a finished change in the cache, then tell whoever waits on it.
-    fn finish(&self, id: u64, op: Op, prepared: Op, done: Done) {
-        let waiter = self.waiters.lock().unwrap().remove(&id);
+    /// Record finished changes: in the cache, all in one transaction, then
+    /// in memory, then wake whoever waits for them.
+    fn finish_batch(&self, batch: Vec<(u64, Op, Op, Done)>) {
+        // Taken before the transaction: `enqueue_and_wait` holds this lock
+        // while queueing, which takes the cache's lock.
+        let waiters: Vec<Option<oneshot::Sender<OpResult>>> = {
+            let mut waiters = self.waiters.lock().unwrap();
+            batch.iter().map(|(id, ..)| waiters.remove(id)).collect()
+        };
+        self.cache.write(|tx| {
+            for ((id, op, prepared, done), waiter) in batch.iter().zip(&waiters) {
+                self.finish_in_cache(tx, *id, op, prepared, done, waiter.is_some());
+            }
+        });
+        // After the commit, and outside the transaction: `push` holds the
+        // pending lock while queueing, which takes the cache's lock.
+        for (_, op, ..) in &batch {
+        {
+                let mut pending = self.pending.lock().unwrap();
+                for p in op.paths() {
+                    if let Some(n) = pending.get_mut(&p) {
+                        *n -= 1;
+                        if *n == 0 {
+                            pending.remove(&p);
+                        }
+                    }
+                }
+                let mut names = self.pending_names.lock().unwrap();
+                for p in names_changed(&op) {
+                    if let Some(n) = names.get_mut(&p) {
+                        *n -= 1;
+                        if *n == 0 {
+                            names.remove(&p);
+                        }
+                    }
+                }
+            }
+    
+        }
+        // Read the last id before looking at the queue: a change queued in
+        // between then has a higher id and must not count as finished.
+        let last = self.last_enqueued.load(Ordering::SeqCst);
+        let first = self.cache.first_op_id();
+        if first.is_none() {
+            self.queue_emptied();
+        }
+        let upto = first.map_or(last, |f| f - 1);
+        self.finished.send_replace(upto);
+        for ((.., done), waiter) in batch.into_iter().zip(waiters) {
+            if let Some(waiter) = waiter {
+                let _ = waiter.send(done.result);
+            }
+        }
+    }
+
+    /// The cache's side of finishing one change. Inside the batch's
+    /// transaction: every cache access goes through `tx`, and only locks
+    /// never held while taking the cache's lock may be taken here.
+    fn finish_in_cache(&self, tx: &Tx<'_>, id: u64, op: &Op, prepared: &Op, done: &Done, has_waiter: bool) {
         let show = |p: &[u8]| String::from_utf8_lossy(p).into_owned();
 
-        match (&op, &prepared, &done.result) {
+        match (op, prepared, &done.result) {
             (
                 Op::Store { path, object, node },
                 Op::Store { path: server_path, .. },
@@ -733,8 +868,8 @@ impl Uploader {
             ) => match conflict {
                 None => {
                     self.note_version(*node, attr.version());
-                    self.update_other_links(*node, path, attr);
-                    self.update_node(*node, path, |n| {
+                    self.update_other_links(tx, *node, path, attr);
+                    self.update_node(tx, *node, path, |n| {
                         n.version = Some(attr.version());
                         n.fetched_at = now_ms();
                         if n.object == Some(*object) {
@@ -752,7 +887,7 @@ impl Uploader {
                         show(copy)
                     );
                     // Show the server's version from now on.
-                    self.update_node(*node, path, |n| {
+                    self.update_node(tx, *node, path, |n| {
                         if n.object == Some(*object) {
                             n.object = None;
                             n.dirty = false;
@@ -770,7 +905,7 @@ impl Uploader {
                     std::io::Error::from_raw_os_error(*errno),
                     saved
                 );
-                self.update_node(*node, path, |n| {
+                self.update_node(tx, *node, path, |n| {
                     if n.object == Some(*object) {
                         n.object = None;
                         n.dirty = false;
@@ -780,11 +915,11 @@ impl Uploader {
                 self.resync_later(path);
             }
             (Op::Request { .. }, _, Ok(response)) => {
-                self.apply(&op, response, &done);
+                self.apply(tx, op, response, done);
                 if let (
                     Op::Request { request: Request::Rename { from, to, .. }, .. },
                     Op::Request { request: Request::Rename { from: sfrom, to: sto, .. }, .. },
-                ) = (&op, &prepared)
+                ) = (op, prepared)
                 {
                     // An item placed under a conflict name moves with its
                     // directory: keep redirecting later changes to it.
@@ -799,14 +934,14 @@ impl Uploader {
                 }
             }
             (Op::Request { request, .. }, Op::Request { request: sent, .. }, Err(errno)) => {
-                self.report_failure(request, sent, *errno, waiter.is_some())
+                self.report_failure(request, sent, *errno, has_waiter)
             }
             _ => {}
         }
 
         if let Some(alt) = &done.moved_to {
             if let Some(local) = op.paths().last() {
-                let what = match &op {
+                let what = match op {
                     Op::Request { request: Request::Rename { .. }, .. } => "renamed",
                     _ => "created",
                 };
@@ -821,7 +956,7 @@ impl Uploader {
             }
         }
 
-        self.cache.remove_op(id, &op);
+        tx.remove_op(id, op);
         {
             let now = std::time::Instant::now();
             let recent = |t: &std::time::Instant| now.duration_since(*t) < std::time::Duration::from_secs(600);
@@ -841,58 +976,26 @@ impl Uploader {
                 names.insert(p, now);
             }
         }
-        {
-            let mut pending = self.pending.lock().unwrap();
-            for p in op.paths() {
-                if let Some(n) = pending.get_mut(&p) {
-                    *n -= 1;
-                    if *n == 0 {
-                        pending.remove(&p);
-                    }
-                }
-            }
-            let mut names = self.pending_names.lock().unwrap();
-            for p in names_changed(&op) {
-                if let Some(n) = names.get_mut(&p) {
-                    *n -= 1;
-                    if *n == 0 {
-                        names.remove(&p);
-                    }
-                }
-            }
-        }
-        // Read the last id before looking at the queue: a change queued in
-        // between then has a higher id and must not count as finished.
-        let last = self.last_enqueued.load(Ordering::SeqCst);
-        let first = self.cache.first_op_id();
-        if first.is_none() {
-            self.queue_emptied();
-        }
-        let upto = first.map_or(last, |f| f - 1);
-        self.finished.send_replace(upto);
-        if let Some(waiter) = waiter {
-            let _ = waiter.send(done.result);
-        }
     }
 
     /// Update a node by nid (wherever it is now), or by path for changes
     /// that weren't made against a cached node.
-    fn update_node(&self, nid: u64, path: &[u8], f: impl FnOnce(&mut Node)) {
+    fn update_node(&self, tx: &Tx<'_>, nid: u64, path: &[u8], f: impl FnOnce(&mut Node)) {
         if nid != 0 {
-            self.cache.update_by_nid(nid, f);
+            tx.update_by_nid(nid, f);
         } else {
-            self.cache.update(path, f);
+            tx.update(path, f);
         }
     }
 
     /// Other names of the same file (hard links) changed too: their link
     /// count, times, and maybe content.
-    fn update_other_links(&self, nid: u64, path: &[u8], attr: &proto::Attr) {
+    fn update_other_links(&self, tx: &Tx<'_>, nid: u64, path: &[u8], attr: &proto::Attr) {
         if attr.kind != Kind::File || attr.nlink < 2 {
             return;
         }
-        let this = if nid != 0 { nid } else { self.cache.get(path).map_or(0, |n| n.nid) };
-        self.cache.update_by_ino(attr.ino, this, |n| {
+        let this = if nid != 0 { nid } else { tx.get(path).map_or(0, |n| n.nid) };
+        tx.update_by_ino(attr.ino, this, |n| {
             if n.dirty {
                 n.version = Some(attr.version());
                 return;
@@ -926,15 +1029,22 @@ impl Uploader {
     fn queue_emptied(&self) {
         self.redirects.lock().unwrap().clear();
         self.versions.lock().unwrap().clear();
-        for path in self.resync.lock().unwrap().drain() {
-            self.cache.invalidate_listing(&path);
-            self.cache.update(&path, |n| n.fetched_at = 0);
+        // Taken out first: the resync lock is taken inside transactions, so
+        // it must not be held while starting one.
+        let resync: Vec<Vec<u8>> = self.resync.lock().unwrap().drain().collect();
+        if !resync.is_empty() {
+            self.cache.write(|tx| {
+                for path in &resync {
+                    tx.invalidate_listing(path);
+                    tx.update(path, |n| n.fetched_at = 0);
+                }
+            });
         }
     }
 
     /// Bring the cache in line with a change the server has applied. Items
     /// are found by nid, since local changes may have moved them since.
-    fn apply(&self, op: &Op, response: &Response, done: &Done) {
+    fn apply(&self, tx: &Tx<'_>, op: &Op, response: &Response, done: &Done) {
         let Op::Request { request, node, other } = op else { return };
         let (node, other) = (*node, *other);
         let now = now_ms();
@@ -953,7 +1063,7 @@ impl Uploader {
         if let Some(a) = attr {
             self.note_version(node, a.version());
             if !matches!(request, Request::Rename { .. }) {
-                self.update_other_links(node, op.paths().last().map_or(&b""[..], |p| p.as_slice()), a);
+                self.update_other_links(tx, node, op.paths().last().map_or(&b""[..], |p| p.as_slice()), a);
             }
         }
         // Server attributes for a node, keeping what's newer locally.
@@ -988,7 +1098,7 @@ impl Uploader {
             };
             match (request, attr) {
                 (Request::Mkdir { path, .. }, Some(a)) => {
-                    self.cache.put(path, &fresh(a, true));
+                    tx.put(path, &fresh(a, true));
                 }
                 (
                     Request::CreateFile { path, .. }
@@ -997,19 +1107,19 @@ impl Uploader {
                     | Request::Link { to: path, .. },
                     Some(a),
                 ) => {
-                    self.cache.put(path, &fresh(a, false));
+                    tx.put(path, &fresh(a, false));
                 }
-                (Request::Unlink { path, .. } | Request::Rmdir { path }, _) => self.cache.remove_tree(path),
+                (Request::Unlink { path, .. } | Request::Rmdir { path }, _) => tx.remove_tree(path),
                 (Request::Rename { from, to, flags, .. }, Some(a)) => {
                     if flags & libc::RENAME_EXCHANGE != 0 {
-                        self.cache.exchange_trees(from, to);
+                        tx.exchange_trees(from, to);
                     } else {
-                        self.cache.rename_tree(from, to);
+                        tx.rename_tree(from, to);
                     }
-                    self.cache.update(to, take(a, false));
+                    tx.update(to, take(a, false));
                 }
                 (Request::SetAttr { path, .. }, Some(a)) => {
-                    self.cache.update(path, take(a, false));
+                    tx.update(path, take(a, false));
                 }
                 _ => {}
             }
@@ -1018,23 +1128,23 @@ impl Uploader {
 
         match (request, attr) {
             (Request::Link { .. }, Some(a)) => {
-                self.cache.update_by_nid(node, take(a, false));
+                tx.update_by_nid(node, take(a, false));
                 // The source is the same inode: its link count and ctime changed.
                 self.note_version(other, a.version());
-                self.cache.update_by_nid(other, |n| {
+                tx.update_by_nid(other, |n| {
                     n.version = Some(a.version());
                     n.attr.nlink = a.nlink;
                 });
             }
             (Request::Rename { flags, .. }, Some(a)) => {
                 // A rename changes the moved item's ctime, hence its version.
-                self.cache.update_by_nid(node, take(a, false));
+                tx.update_by_nid(node, take(a, false));
                 if flags & libc::RENAME_EXCHANGE != 0 {
-                    self.cache.update_by_nid(other, |n| n.fetched_at = 0);
+                    tx.update_by_nid(other, |n| n.fetched_at = 0);
                 }
             }
             (_, Some(a)) => {
-                self.cache.update_by_nid(node, take(a, done.merged));
+                tx.update_by_nid(node, take(a, done.merged));
             }
             // Unlink, Rmdir: already gone from the cache.
             _ => {}

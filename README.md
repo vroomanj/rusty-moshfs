@@ -151,7 +151,7 @@ the server is local, so this measures round trips and CPU, not bandwidth):
 | read them again | 33.9 s | 0.03 s | 0.03 s |
 | read a 50 MB file | 5.4 s | 0.6 s | 0.12 s |
 | write a 50 MB file, then sync | | 0.6 s | 0.26 s |
-| `cp -a` of 3,700 files, then sync | | 9.5 s | 3.7 s |
+| `cp -a` of 3,700 files, then sync | | 8.4 s | 2.4 s |
 | append to 200 files, then sync | 34.0 s | 0.4 s | 0.19 s |
 
 How it gets there:
@@ -164,7 +164,11 @@ How it gets there:
   consecutive attribute changes to a file are merged while queued.
 - The kernel keeps attributes, "not found" answers and file pages between
   opens for `--attr-timeout`, and listings carry attributes (READDIRPLUS).
-- The cache's SQLite statements are prepared once and reused.
+- The cache's SQLite statements are prepared once and reused, and it runs
+  in exclusive locking mode (only one process ever uses a cache). Each
+  change is one transaction; finished uploads are recorded up to 32 per
+  transaction, and new changes reach the uploader in memory rather than
+  being read back from the queue table.
 - Both ends ask for 8 MiB UDP socket buffers. Linux's default limit is
   208 KiB (about 90 packets): a burst bigger than that is dropped, and QUIC
   slows down on any loss. The client says so when it gets less than 2 MiB;
