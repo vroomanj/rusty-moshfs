@@ -1,0 +1,297 @@
+# moshfs
+
+A remote filesystem that survives roaming, suspend/resume and network
+outages. It works like sshfs, but borrows mosh's design: SSH is used only to
+start the server, and the session then runs over UDP (QUIC), identified by a
+secret session token instead of by the client's IP address.
+
+**Status: prototype.** Reads and writes work; see the limitations below.
+
+## How it works
+
+1. `moshfs mount host:path ~/mnt` runs `ssh host moshfs server path`.
+2. The server binds a UDP port (60001–60999), generates a fresh Ed25519
+   certificate and a random 256-bit session token, prints
+   `MOSHFS CONNECT <ip> <port> <cert-sha256> <token>`, and runs in the
+   background. SSH exits.
+3. The client connects over QUIC, accepts only the certificate whose
+   fingerprint came over SSH, and authenticates with the token. It tries the
+   address the server sees itself at first, then the host name as given
+   (which is what works behind NAT or a jump host).
+4. The directory is mounted with FUSE. Each file operation is one QUIC
+   stream.
+
+Why it survives network trouble:
+
+| Event | What happens |
+|---|---|
+| Client IP/port changes (Wi-Fi ↔ cellular, NAT rebinding) | QUIC connection migration; no reconnect needed |
+| Packet loss, short dropouts | QUIC retransmits |
+| Outage longer than 20 s, laptop sleep | The connection times out; the client reconnects with the same token, and the server keeps open files in the session, not the connection |
+| During any outage | File operations wait (like an NFS hard mount), then complete. `--timeout SECS` makes any operation that takes longer fail with EIO instead (queued uploads are never abandoned) |
+
+## Writes run exactly once
+
+A retry after a lost reply must not run the operation a second time: a
+repeated `mkdir` fails with EEXIST, a repeated `rename` or `unlink` with
+ENOENT, and a repeated append writes the data twice. moshfs uses the same
+approach as NFSv4.1 sessions:
+
+- Every state-changing request (open, create, write, setattr, mkdir, mknod,
+  unlink, rmdir, rename, symlink, link, fsync, release) carries a sequence
+  number, which stays the same on every retry.
+- The server keeps each reply in a reply cache. A request it has already
+  seen is answered from the cache, or waits for the original if that is
+  still running. It is never executed again.
+- Each request also says which replies the client has already received
+  (`ack_below`). The server then forgets those replies, and ignores any late
+  copy of an acknowledged request, for example one delayed on an old
+  connection.
+- The cache belongs to the session, not the connection, so it survives
+  reconnects.
+
+Reads (stat, readdir, readlink, read, statfs) are safe to repeat and are
+not sequenced.
+
+## The cache
+
+By default the client keeps a local copy of what it has seen: attributes,
+directory listings and file contents, in `~/.cache/moshfs/<id>/` (SQLite
+plus one file per cached content). Like mosh's local echo, most operations
+then don't wait for the network:
+
+- **Reads** of cached files and listings are local. File contents are
+  fetched in 256 KiB pieces as they are read, with readahead that grows
+  while reading sequentially (up to 16 MiB) and is topped up as the reader
+  moves on, so it never waits for the next batch. A jump to another part of
+  the file gets no readahead, so opening a large file to read a little of it
+  downloads only that. Pieces are kept across mounts, and are
+  checked to come from one version of the file: if it changes on the server
+  while partly cached, the old pieces are dropped. The first write to a
+  partly fetched file fetches the rest first (a conflict may need all of
+  your version, and by then the server's original may be gone); `>` and
+  other truncations to zero don't. While connected,
+  cached attributes are trusted for 3 s (`--attr-timeout`), then rechecked;
+  a whole directory is rechecked in one round trip. If the server doesn't
+  answer within 1.5 s, the cached answer is used.
+- **Writes** go to the cached copy and return at once. On close (or fsync,
+  or every 30 s for a file kept open) the change joins an on-disk
+  **upload queue**. Only the parts of the file that changed are sent: the
+  client records which byte ranges were written (and any truncation), and
+  the server applies them in place on top of the exact version the edits
+  started from. If the server's file is any other version, or the changes
+  cover more than half the file, the whole file is sent instead. The queue is sent in the background, in order, with up to
+  `--max-inflight` (default 128) changes in flight. The queue survives
+  crashes and is resumed by the next mount of the same directory.
+- **`fsync(file)`** waits until that file is uploaded and flushed to the
+  server's disk. **`sync ~/mnt`** (with the directory argument) waits until
+  everything is uploaded, then flushes the server's filesystem. Uploads
+  nobody waits for aren't flushed individually (like a local disk's page
+  cache), so a power cut on the server can lose the last few seconds. A plain
+  `sync` with no argument doesn't reach moshfs.
+- **Unmounting** (Ctrl-C, SIGTERM or SIGHUP) waits for the queue to empty; a
+  second Ctrl-C leaves the rest for the next mount; a third exits at once
+  (needed if a program still has files open on the mount, which keeps it
+  alive). Ctrl-C before the mount is up stops the server and exits.
+- **Creating, renaming and deleting** (files, directories, symlinks, hard
+  links) also happen locally first and join the same queue, whenever the
+  cache knows the directory's entries well enough to decide the outcome
+  ("does this name exist?", "is this directory empty?"): from a listing
+  that's fresh (fetched once per directory, not per file), or from any
+  cached listing while offline.
+- **Offline** (the mount stays; the server just can't be reached),
+  everything cached keeps working: reading, editing, creating, renaming,
+  deleting. Only things never cached wait for the connection: the content
+  of files never opened, and changes in directories never listed.
+- Files over `--max-cached-file` (default 256M) bypass the cache, as does
+  everything with `--no-cache`. Cached content is limited to `--cache-size`
+  (default 1G), least recently used first; changes not yet uploaded are
+  never evicted.
+
+### Conflicts
+
+Each upload names the server version its content started from, and the
+server only replaces a file still at that version. If the file changed on
+the server meanwhile:
+
+- `--on-conflict=keep-both` (default): the server's file stays; your version
+  is written next to it as e.g. `report.moshfs-conflict-20261211-153000-laptop.txt`,
+  and the client logs a warning. Nothing is lost.
+- `--on-conflict=overwrite`: your version replaces the server's (logged on
+  the server).
+
+A file deleted on the server meanwhile is recreated with your version.
+
+Changes to names are checked the same way, and never clobber anything
+created or changed on the server while yours waited:
+
+| You (offline) | Meanwhile on the server | Result |
+|---|---|---|
+| create `x` | someone created `x` | theirs stays; yours is created as `x.moshfs-conflict-…`, and your later queued changes to it follow it there |
+| rename `a` to `b` | someone created `b` | theirs stays; yours goes to `b.moshfs-conflict-…` |
+| delete `x` | someone edited `x` | `x` is kept |
+| `rmdir d` | someone added files to `d` | `d` is kept |
+| `mkdir d` | someone made `d` | the two are merged |
+
+"Changed" means the content: a change of permissions, or of the link count,
+doesn't count. Each conflict is logged on the client; once all queued
+changes are uploaded, the affected directories are re-read so the mount
+shows the server's actual state. An upload the server refuses (e.g.
+permission denied, disk full) is logged, and your version is saved in the
+cache's `recovered/` directory.
+
+Timings from `scripts/bench.sh` (`LATENCY=50` adds 50 ms to every request;
+the server is local, so this measures round trips and CPU, not bandwidth):
+
+| | `--no-cache`, 50 ms | cache, 50 ms | cache, 0 ms |
+|---|---|---|---|
+| create 200 files | 41.4 s | 0.19 s | 0.15 s |
+| `ls -l` of 200 files | 11.5 s | 0.08 s | 0.04 s |
+| read 200 small files, first time | 33.6 s | 0.5 s | 0.06 s |
+| read them again | 33.9 s | 0.03 s | 0.03 s |
+| read a 50 MB file | 5.4 s | 0.6 s | 0.12 s |
+| write a 50 MB file, then sync | | 0.6 s | 0.26 s |
+| `cp -a` of 3,700 files, then sync | | 9.5 s | 3.7 s |
+| append to 200 files, then sync | 34.0 s | 0.4 s | 0.19 s |
+
+How it gets there:
+
+- Reads fetch only the pieces needed, write each as it arrives, and read
+  ahead in the background. A few cache misses in one directory in quick
+  succession start fetching its other small files, 32 at a time.
+- Uploads run up to `--max-inflight` (default 128) at a time, large ones
+  staged 4 pieces at a time before taking their place in the order;
+  consecutive attribute changes to a file are merged while queued.
+- The kernel keeps attributes, "not found" answers and file pages between
+  opens for `--attr-timeout`, and listings carry attributes (READDIRPLUS).
+- The cache's SQLite statements are prepared once and reused.
+- Both ends ask for 8 MiB UDP socket buffers. Linux's default limit is
+  208 KiB (about 90 packets): a burst bigger than that is dropped, and QUIC
+  slows down on any loss. The client says so when it gets less than 2 MiB;
+  raise the limit with
+  `sudo sysctl -w net.core.rmem_max=8388608 net.core.wmem_max=8388608`
+  (and a file in `/etc/sysctl.d/` to keep it).
+
+Over a real link (`scripts/bench-remote.sh user@host DIR MODE`: 22 ms
+round trip, 4.1 MB/s up and 11 MB/s down as measured by SSH; verified on
+the server by checksum):
+
+| | moshfs (cache) | moshfs `--no-cache` | sshfs |
+|---|---|---|---|
+| create 200 files, then sync | 0.24 s | 15.2 s | 15.0 s |
+| read 200 small files | 0.21 s | 12.2 s | 7.6 s |
+| read them again | 0.01 s | 11.6 s | 7.6 s |
+| read a 50 MB file | 2.9 s (17 MB/s) | 7.7 s | 4.3–5.3 s |
+| 4 KB from a 50 MB file | 0.05 s (0.12 s first) | 0.06 s | 0.06 s |
+| write a 50 MB file, then sync | 10.7 s | 11.7 s | 10.6 s |
+| `cp -a` of 776 files (9 MB), then sync | 2.4 s | 216 s | 287 s |
+| append to 200 files, then sync | 0.19 s | 11.6 s | 10.9 s |
+
+Uploads are limited by the link. The first read on a new connection takes a
+few extra round trips while QUIC's congestion window grows (slow start).
+
+## Crypto
+
+TLS 1.3 via [rustls](https://github.com/rustls/rustls) with the
+[rustls-openssl](https://github.com/tofay/rustls-openssl) provider, using a
+vendored OpenSSL (3.5+, which has ML-KEM). Sessions negotiate
+**X25519MLKEM768** (hybrid post-quantum) key exchange with
+TLS13_AES_256_GCM_SHA384; `cargo test` checks this. quinn also compiles in
+`ring`, used only for its internal stateless-reset and retry-token HMACs.
+
+## Build
+
+Needs Rust/cargo, a C compiler, and Perl (with `FindBin` and `Time::Piece`)
+to build the bundled OpenSSL. On Fedora:
+
+    sudo dnf install cargo gcc perl-FindBin perl-Time-Piece
+    cargo build --release
+    cargo test
+
+The client needs FUSE (`/dev/fuse` and `fusermount3`, standard on Linux)
+and Linux 5.2 or newer (FUSE protocol 7.31).
+
+## Tests
+
+    cargo test                  # unit tests: TLS, inode and cache bookkeeping
+    scripts/test-writes.sh      # mounts a temp dir and runs ~25 file operations,
+                                # cp -a of 3,700 files, and git init/commit,
+                                # checking each result on the server side
+    scripts/test-writes.sh 3    # the same, while the server drops 1 in 3 replies
+                                # to state-changing requests, forcing retries
+                                # (with the cache, add MOUNT_ARGS="--max-inflight 8":
+                                # each drop closes the connection, and with 128
+                                # requests in flight little gets done in between)
+    MOUNT_ARGS=--no-cache scripts/test-writes.sh     # the same without the cache
+    scripts/test-cache.sh       # offline reads, edits, creates, renames and
+                                # deletes; content and name conflicts; partial
+                                # uploads and downloads; and a crash with
+                                # changes queued
+    LATENCY=50 scripts/bench.sh # timings with 50 ms added to every request
+    scripts/bench-remote.sh user@host DIR cache|nocache|sshfs
+                                # timings over a real link, in a new folder
+                                # inside DIR on the server (removed after)
+
+Test-only environment variables: `MOSHFS_TEST_DROP_REPLY_EVERY=N` (server:
+drop every Nth reply to a state-changing request), `MOSHFS_TEST_LATENCY_MS`
+(client: delay every request), `MOSHFS_TEST_TRACE` (log every request, on
+the client and, with `--local`, on the server).
+
+In the second mode, every operation must still happen exactly once. A run
+with the reply cache disabled fails it: of 200 appends, 68 were written
+twice, and mkdir, O_EXCL create, rename and unlink failed with EEXIST or
+ENOENT.
+
+## Use
+
+Install the same `moshfs` binary on both machines (on the server, somewhere
+in `$PATH`, or pass `--remote-command /path/to/moshfs`). Open UDP
+60001–60999 in the server's firewall.
+
+    moshfs mount user@host:projects ~/mnt     # path is relative to remote $HOME
+    moshfs mount --ssh "ssh -p 2222" host: ~/mnt
+    # Ctrl-C (or SIGTERM) unmounts; the server exits too.
+
+Local testing, without SSH:
+
+    moshfs mount --local /some/dir ~/mnt
+    moshfs mount --local --rebind-every 2 /some/dir ~/mnt   # simulate roaming
+
+Other options: `--read-only`, `--no-cache`, `--cache-dir`, `--cache-size`,
+`--max-cached-file`, `--on-conflict`, `--attr-timeout`, `--max-inflight`,
+`--timeout SECS`, `--server-log PATH` (log file on the
+server), `--server-idle-exit SECS` (the server exits after this long with no
+client; default one day).
+
+## Limitations / next steps
+
+- Offline, changes in a directory the cache has never listed wait for the
+  connection (the cache can't tell whether a name is taken there).
+- Hard links: the cache keeps a separate copy per name, so a write through
+  one name shows under the other only after the upload.
+- Writing to a large file you haven't read downloads it first (see above).
+  Files over `--max-cached-file` aren't cached at all, so writes to them
+  wait for the server.
+- A file written while open when the client crashed is uploaded whole on
+  the next mount (which parts changed isn't recorded until close).
+- A conflict is decided per file; there is no merging.
+- If the client crashes in the middle of an upload, the retry after
+  remounting can occasionally produce a spurious conflict copy (identical
+  retries are recognised; partially overlapping ones aren't).
+- A directory listing is one message of at most 16 MiB, roughly 150,000
+  entries.
+- With `--timeout`, an operation reported as failed (EIO) may still have
+  completed on the server, if it was already running there. `--timeout`
+  applies only to operations programs wait on; queued changes are never
+  abandoned (that would leave a gap in the order every later change waits on).
+- An upload that fails partway on the server (say, the disk fills up) can
+  leave that file half old, half new there; the client's version is kept in
+  `recovered/`.
+- Hard links appear as separate inodes (nlink is still correct), as in sshfs.
+- No file locking (flock/fcntl locks apply on the client only).
+- Inode table grows without bound (FUSE `forget` is ignored).
+- A server restart ends the session; you must remount. The client notices
+  when the server says it's exiting, or when something else now answers on
+  its address: it then says so, programs get "not connected" errors, and
+  changes not yet uploaded wait in the cache for the next mount.
+- Linux only.

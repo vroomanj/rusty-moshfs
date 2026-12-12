@@ -1,0 +1,1282 @@
+//! FUSE side. Each kernel request is handed to the tokio runtime and answered
+//! from there, so one operation waiting on the network never blocks the
+//! others (or the FUSE thread).
+//!
+//! Inode numbers are local: the client maps each one to a path relative to
+//! the export root, as sshfs does, and the server only ever sees paths. When
+//! a rename or unlink succeeds, the map is updated to match.
+//!
+//! With the cache (the default) most operations are answered by `Cached`;
+//! with --no-cache, and for files too big to cache, they go straight to the
+//! server ("direct").
+
+use crate::cached::{Cached, Obj, Opened, FLUSH_AFTER};
+use crate::client::Rpc;
+use crate::proto::{self, Attr, Kind, Request as P, Response, SetTime};
+use fuser::{
+    FileAttr, FileType, Filesystem, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
+    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
+};
+use libc::{EBADF, EIO, ENOENT, EROFS};
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::runtime::Handle as Runtime;
+use tokio::sync::watch;
+
+/// The mount's lifecycle, for what Ctrl-C does (see client::mount).
+pub const PHASE_STARTING: u8 = 0;
+pub const PHASE_MOUNTED: u8 = 1;
+pub const PHASE_STOPPING: u8 = 2;
+
+/// How long the kernel may cache attributes, lookups (including "doesn't
+/// exist") and listings, in milliseconds: --attr-timeout with the cache
+/// (the cache itself trusts its answers that long), 1 s without.
+static TTL_MS: AtomicU64 = AtomicU64::new(1000);
+
+fn ttl() -> Duration {
+    Duration::from_millis(TTL_MS.load(Ordering::Relaxed))
+}
+const ROOT_INO: u64 = 1;
+
+/// Files owned by the remote user appear as owned by the local user, and
+/// the other way round for chown.
+#[derive(Clone, Copy)]
+pub struct IdMap {
+    pub remote_uid: u32,
+    pub remote_gid: u32,
+    pub local_uid: u32,
+    pub local_gid: u32,
+}
+
+impl IdMap {
+    fn to_remote_uid(self, uid: u32) -> u32 {
+        if uid == self.local_uid { self.remote_uid } else { uid }
+    }
+    fn to_remote_gid(self, gid: u32) -> u32 {
+        if gid == self.local_gid { self.remote_gid } else { gid }
+    }
+}
+
+#[derive(Default)]
+struct Inodes {
+    paths: HashMap<u64, PathBuf>,
+    /// Ordered, so a subtree is one contiguous range (paths order component
+    /// by component: "a" < "a/b" < "a/c" < "ab").
+    inos: std::collections::BTreeMap<PathBuf, u64>,
+    /// How many times the kernel was given each inode (it forgets them).
+    lookups: HashMap<u64, u64>,
+    next: u64,
+}
+
+impl Inodes {
+    fn new() -> Self {
+        let mut inodes = Inodes { next: ROOT_INO + 1, ..Default::default() };
+        inodes.paths.insert(ROOT_INO, PathBuf::new());
+        inodes.inos.insert(PathBuf::new(), ROOT_INO);
+        inodes
+    }
+
+    fn path(&self, ino: u64) -> Option<PathBuf> {
+        self.paths.get(&ino).cloned()
+    }
+
+    fn ino_for(&mut self, path: &Path) -> u64 {
+        if let Some(&ino) = self.inos.get(path) {
+            return ino;
+        }
+        let ino = self.next;
+        self.next += 1;
+        self.paths.insert(ino, path.to_path_buf());
+        self.inos.insert(path.to_path_buf(), ino);
+        ino
+    }
+
+    /// The inode for `path`, counted as handed to the kernel (an entry
+    /// reply), which will forget it again later.
+    fn entry_ino(&mut self, path: &Path) -> u64 {
+        let ino = self.ino_for(path);
+        *self.lookups.entry(ino).or_insert(0) += 1;
+        ino
+    }
+
+    /// The kernel dropped `n` references; with none left, the inode number
+    /// is free to forget (it isn't reused: a later lookup gets a new one).
+    fn forget(&mut self, ino: u64, n: u64) {
+        if ino == ROOT_INO {
+            return;
+        }
+        let left = match self.lookups.get_mut(&ino) {
+            Some(count) => {
+                *count = count.saturating_sub(n);
+                *count
+            }
+            None => 0,
+        };
+        if left == 0 {
+            self.lookups.remove(&ino);
+            if let Some(path) = self.paths.remove(&ino) {
+                if self.inos.get(&path) == Some(&ino) {
+                    self.inos.remove(&path);
+                }
+            }
+        }
+    }
+
+    /// Take `path` and everything below it out of the map.
+    fn take_tree(&mut self, path: &Path) -> Vec<(PathBuf, u64)> {
+        let taken: Vec<(PathBuf, u64)> = self
+            .inos
+            .range(path.to_path_buf()..)
+            .take_while(|(p, _)| p.starts_with(path))
+            .map(|(p, &ino)| (p.clone(), ino))
+            .collect();
+        for (p, ino) in &taken {
+            self.inos.remove(p);
+            self.paths.remove(ino);
+        }
+        taken
+    }
+
+    fn put_tree(&mut self, entries: Vec<(PathBuf, u64)>, from: &Path, to: &Path) {
+        for (p, ino) in entries {
+            let rest = p.strip_prefix(from).expect("taken from under `from`");
+            // Not `to.join("")`: that adds a trailing slash, and the server
+            // would then fail to open a file as "config/" with ENOTDIR.
+            let new = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
+            self.paths.insert(ino, new.clone());
+            self.inos.insert(new, ino);
+        }
+    }
+
+    fn removed(&mut self, path: &Path) {
+        self.take_tree(path);
+    }
+
+    fn renamed(&mut self, from: &Path, to: &Path) {
+        let moved = self.take_tree(from);
+        self.take_tree(to); // whatever was replaced at the destination
+        self.put_tree(moved, from, to);
+    }
+
+    fn exchanged(&mut self, a: &Path, b: &Path) {
+        let at_a = self.take_tree(a);
+        let at_b = self.take_tree(b);
+        self.put_tree(at_a, a, b);
+        self.put_tree(at_b, b, a);
+    }
+}
+
+/// A directory's entries: inode, type, name, and attributes if known.
+type DirListing = Vec<(u64, FileType, OsString, Option<FileAttr>)>;
+
+/// An open file.
+enum Handle {
+    /// A file handle on the server (no cache, or a file too big to cache).
+    Direct { fh: u64 },
+    /// The cached copy. `attr` is how the file looked when opened, for
+    /// questions about it after it has been deleted.
+    Cached { obj: Arc<Obj>, append: bool, attr: Attr },
+}
+
+/// Open files by (local) file handle, and by inode.
+#[derive(Default)]
+struct Handles {
+    by_fh: Mutex<HashMap<u64, (u64, Arc<Handle>)>>,
+    by_ino: Mutex<HashMap<u64, Vec<u64>>>,
+    next: AtomicU64,
+}
+
+impl Handles {
+    fn add(&self, ino: u64, handle: Handle) -> u64 {
+        let fh = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        self.by_fh.lock().unwrap().insert(fh, (ino, Arc::new(handle)));
+        self.by_ino.lock().unwrap().entry(ino).or_default().push(fh);
+        fh
+    }
+
+    fn get(&self, fh: u64) -> Option<Arc<Handle>> {
+        self.by_fh.lock().unwrap().get(&fh).map(|(_, h)| h.clone())
+    }
+
+    /// Any open handle for `ino` (fstat and fchmod arrive without one).
+    fn any_for(&self, ino: u64) -> Option<Arc<Handle>> {
+        let fh = *self.by_ino.lock().unwrap().get(&ino)?.first()?;
+        self.get(fh)
+    }
+
+    fn remove(&self, fh: u64) -> Option<(u64, Arc<Handle>)> {
+        let (ino, handle) = self.by_fh.lock().unwrap().remove(&fh)?;
+        let mut by_ino = self.by_ino.lock().unwrap();
+        if let Some(fhs) = by_ino.get_mut(&ino) {
+            fhs.retain(|&f| f != fh);
+            if fhs.is_empty() {
+                by_ino.remove(&ino);
+            }
+        }
+        Some((ino, handle))
+    }
+}
+
+pub struct MoshFs {
+    rt: Runtime,
+    rpc: Arc<Rpc>,
+    idmap: IdMap,
+    read_only: bool,
+    cached: Option<Arc<Cached>>,
+    inodes: Arc<Mutex<Inodes>>,
+    handles: Arc<Handles>,
+    dirs: Arc<Mutex<HashMap<u64, DirListing>>>,
+    next_dh: Arc<AtomicU64>,
+    /// Set when the user asks (with a second Ctrl-C) not to wait for
+    /// queued changes at unmount.
+    abort: watch::Receiver<bool>,
+    phase: Arc<std::sync::atomic::AtomicU8>,
+    /// Per inode, the content (object, version) it was last opened with.
+    kept: Arc<Mutex<HashMap<u64, (u64, Option<proto::Version>)>>>,
+}
+
+impl MoshFs {
+    pub fn new(
+        rt: Runtime,
+        rpc: Arc<Rpc>,
+        idmap: IdMap,
+        read_only: bool,
+        cached: Option<Arc<Cached>>,
+        abort: watch::Receiver<bool>,
+        phase: Arc<std::sync::atomic::AtomicU8>,
+    ) -> Self {
+        let inodes = Arc::new(Mutex::new(Inodes::new()));
+        if let Some(c) = &cached {
+            TTL_MS.store(c.attr_ttl.as_millis() as u64, Ordering::Relaxed);
+        }
+        if let Some(c) = &cached {
+            // Upload files that stay open and keep changing.
+            let (c, inodes) = (c.clone(), inodes.clone());
+            rt.spawn(async move {
+                let mut ticks = 0u64;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    ticks += 1;
+                    if ticks % 6 == 0 {
+                        // Keep cached content within --cache-size (every 30 s).
+                        let c = c.clone();
+                        let _ = tokio::task::spawn_blocking(move || c.cache.evict()).await;
+                    }
+                    c.flush_open(FLUSH_AFTER, |ino| inodes.lock().unwrap().path(ino).map(|p| bytes(&p)));
+                }
+            });
+        }
+        MoshFs {
+            rt,
+            rpc,
+            idmap,
+            read_only,
+            cached,
+            inodes,
+            handles: Arc::new(Handles::default()),
+            dirs: Arc::new(Mutex::new(HashMap::new())),
+            next_dh: Arc::new(AtomicU64::new(1)),
+            abort,
+            phase,
+            kept: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn path(&self, ino: u64) -> Option<PathBuf> {
+        self.inodes.lock().unwrap().path(ino)
+    }
+
+    fn child(&self, parent: u64, name: &OsStr) -> Option<PathBuf> {
+        self.path(parent).map(|p| p.join(name))
+    }
+
+    /// Without the cache: send a change to the server and expect the
+    /// attributes of `path` back; reply with a directory entry.
+    fn entry(&self, path: PathBuf, request: P, reply: ReplyEntry) {
+        let (rpc, inodes, idmap) = (self.rpc.clone(), self.inodes.clone(), self.idmap);
+        self.rt.spawn(async move {
+            match rpc.call(request).await {
+                Ok(Response::Attr(a)) => {
+                    let ino = inodes.lock().unwrap().entry_ino(&path);
+                    reply.entry(&ttl(), &to_fuse(ino, &a, idmap), 0);
+                }
+                Ok(_) => reply.error(EIO),
+                Err(errno) => reply.error(errno),
+            }
+        });
+    }
+
+    /// Without the cache: send a change with no answer beyond success, then
+    /// `on_success`.
+    fn empty(&self, request: P, reply: ReplyEmpty, on_success: impl FnOnce(&mut Inodes) + Send + 'static) {
+        let (rpc, inodes) = (self.rpc.clone(), self.inodes.clone());
+        self.rt.spawn(async move {
+            match rpc.call(request).await {
+                Ok(Response::Ok | Response::Attr(_)) => {
+                    on_success(&mut inodes.lock().unwrap());
+                    reply.ok();
+                }
+                Ok(_) => reply.error(EIO),
+                Err(errno) => reply.error(errno),
+            }
+        });
+    }
+
+    /// Before a change to names or attributes: upload files written and
+    /// closed since, so the server gets the content first.
+    fn upload_closed(&self) {
+        if let Some(c) = &self.cached {
+            let inodes = self.inodes.clone();
+            c.upload_closed(|ino| inodes.lock().unwrap().path(ino).map(|p| bytes(&p)));
+        }
+    }
+
+    /// With the cache: run a local change that yields the new item's
+    /// attributes, and reply with a directory entry for `path`.
+    fn cached_entry<F>(&self, path: PathBuf, reply: ReplyEntry, change: impl FnOnce(Arc<Cached>, Vec<u8>) -> F + Send + 'static)
+    where
+        F: std::future::Future<Output = Result<Attr, i32>> + Send,
+    {
+        self.upload_closed();
+        let (c, inodes, idmap) = (self.cached.clone().expect("cache mode"), self.inodes.clone(), self.idmap);
+        self.rt.spawn(async move {
+            match change(c, bytes(&path)).await {
+                Ok(a) => {
+                    let ino = inodes.lock().unwrap().entry_ino(&path);
+                    reply.entry(&ttl(), &to_fuse(ino, &a, idmap), 0);
+                }
+                Err(errno) => reply.error(errno),
+            }
+        });
+    }
+
+    /// With the cache: run a local change, then `on_success`.
+    fn cached_empty<F>(
+        &self,
+        reply: ReplyEmpty,
+        change: impl FnOnce(Arc<Cached>) -> F + Send + 'static,
+        on_success: impl FnOnce(&mut Inodes) + Send + 'static,
+    ) where
+        F: std::future::Future<Output = Result<(), i32>> + Send,
+    {
+        self.upload_closed();
+        let (c, inodes) = (self.cached.clone().expect("cache mode"), self.inodes.clone());
+        self.rt.spawn(async move {
+            match change(c).await {
+                Ok(()) => {
+                    on_success(&mut inodes.lock().unwrap());
+                    reply.ok();
+                }
+                Err(errno) => reply.error(errno),
+            }
+        });
+    }
+
+    /// Reply to a request about a file by asking the server directly.
+    fn attr_direct(&self, ino: u64, request: P, reply: ReplyAttr) {
+        let (rpc, idmap) = (self.rpc.clone(), self.idmap);
+        self.rt.spawn(async move {
+            match rpc.call(request).await {
+                Ok(Response::Attr(a)) => reply.attr(&ttl(), &to_fuse(ino, &a, idmap)),
+                Ok(_) => reply.error(EIO),
+                Err(errno) => reply.error(errno),
+            }
+        });
+    }
+}
+
+/// Attributes of an open cached file from its handle (it may be deleted).
+fn handle_attr(c: &Cached, handle: &Handle) -> Option<Attr> {
+    let Handle::Cached { obj, attr, .. } = handle else { return None };
+    let mut attr = attr.clone();
+    if let Some(m) = c.obj_meta(obj) {
+        attr.size = m.len();
+        if c.obj_written(obj) {
+            attr.mtime = (m.mtime(), m.mtime_nsec() as u32);
+        }
+    }
+    Some(attr)
+}
+
+fn bytes(path: &Path) -> Vec<u8> {
+    path.as_os_str().as_bytes().to_vec()
+}
+
+fn file_type(kind: Kind) -> FileType {
+    match kind {
+        Kind::File => FileType::RegularFile,
+        Kind::Dir => FileType::Directory,
+        Kind::Symlink => FileType::Symlink,
+        Kind::BlockDevice => FileType::BlockDevice,
+        Kind::CharDevice => FileType::CharDevice,
+        Kind::NamedPipe => FileType::NamedPipe,
+        Kind::Socket => FileType::Socket,
+    }
+}
+
+fn time((secs, nsecs): (i64, u32)) -> SystemTime {
+    if secs >= 0 {
+        UNIX_EPOCH + Duration::new(secs as u64, nsecs)
+    } else {
+        UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs()) + Duration::from_nanos(nsecs.into())
+    }
+}
+
+fn set_time(t: TimeOrNow) -> SetTime {
+    match t {
+        TimeOrNow::Now => SetTime::Now,
+        TimeOrNow::SpecificTime(t) => match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => SetTime::At(d.as_secs() as i64, d.subsec_nanos()),
+            Err(e) => {
+                // Before 1970: whole seconds back, then nanoseconds forward.
+                let d = e.duration();
+                let secs = -(d.as_secs() as i64) - i64::from(d.subsec_nanos() > 0);
+                let nanos = if d.subsec_nanos() > 0 { 1_000_000_000 - d.subsec_nanos() } else { 0 };
+                SetTime::At(secs, nanos)
+            }
+        },
+    }
+}
+
+fn to_fuse(ino: u64, a: &proto::Attr, idmap: IdMap) -> FileAttr {
+    FileAttr {
+        ino,
+        size: a.size,
+        blocks: a.blocks,
+        atime: time(a.atime),
+        mtime: time(a.mtime),
+        ctime: time(a.ctime),
+        crtime: time(a.ctime),
+        kind: file_type(a.kind),
+        perm: a.perm,
+        nlink: a.nlink,
+        uid: if a.uid == idmap.remote_uid { idmap.local_uid } else { a.uid },
+        gid: if a.gid == idmap.remote_gid { idmap.local_gid } else { a.gid },
+        rdev: a.rdev,
+        blksize: a.blksize,
+        flags: 0,
+    }
+}
+
+/// Attributes for a file we know nothing else about.
+fn blank_attr(kind: Kind) -> Attr {
+    Attr {
+        ino: 0,
+        size: 0,
+        blocks: 0,
+        atime: (0, 0),
+        mtime: (0, 0),
+        ctime: (0, 0),
+        kind,
+        perm: 0o644,
+        nlink: 1,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: 4096,
+    }
+}
+
+impl Filesystem for MoshFs {
+    fn init(&mut self, _req: &Request<'_>, config: &mut fuser::KernelConfig) -> Result<(), libc::c_int> {
+        // Let open() see O_TRUNC, instead of the kernel sending a separate
+        // "set size 0" first. With the cache, `echo x > file` is then one
+        // upload rather than two (an empty file, then the content), which
+        // matters when it conflicts: one conflict copy, not an empty extra.
+        let _ = config.add_capabilities(fuser::consts::FUSE_ATOMIC_O_TRUNC);
+        // Listings with attributes; drop cached pages when a file's mtime or
+        // size is seen to change (backing up FOPEN_KEEP_CACHE).
+        let _ = config.add_capabilities(fuser::consts::FUSE_DO_READDIRPLUS | fuser::consts::FUSE_READDIRPLUS_AUTO);
+        let _ = config.add_capabilities(fuser::consts::FUSE_AUTO_INVAL_DATA);
+        self.phase.store(PHASE_MOUNTED, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        let Some(path) = self.child(parent, name) else {
+            return reply.error(ENOENT);
+        };
+        let Some(c) = self.cached.clone() else {
+            let (rpc, inodes, idmap) = (self.rpc.clone(), self.inodes.clone(), self.idmap);
+            self.rt.spawn(async move {
+                match rpc.call(P::Stat { path: bytes(&path) }).await {
+                    Ok(Response::Attr(a)) => {
+                        let ino = inodes.lock().unwrap().entry_ino(&path);
+                        reply.entry(&ttl(), &to_fuse(ino, &a, idmap), 0);
+                    }
+                    Ok(_) => reply.error(EIO),
+                    Err(errno) => reply.error(errno),
+                }
+            });
+            return;
+        };
+        let (inodes, idmap) = (self.inodes.clone(), self.idmap);
+        self.rt.spawn(async move {
+            match c.stat(&bytes(&path)).await {
+                Ok(node) => {
+                    let ino = inodes.lock().unwrap().entry_ino(&path);
+                    reply.entry(&ttl(), &to_fuse(ino, &c.effective(ino, &node), idmap), 0);
+                }
+                // Let the kernel remember that it doesn't exist (inode 0 is
+                // a negative entry): compilers and interpreters probe many
+                // missing files. A create through the mount replaces it.
+                Err(libc::ENOENT) => reply.entry(&ttl(), &to_fuse(0, &blank_attr(Kind::File), idmap), 0),
+                Err(errno) => reply.error(errno),
+            }
+        });
+    }
+
+    fn getattr(&mut self, _req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
+        let path = self.path(ino);
+        let handle = fh.and_then(|fh| self.handles.get(fh)).or_else(|| self.handles.any_for(ino));
+        // A file too big to cache is written straight to the server: ask it.
+        if let Some(Handle::Direct { fh }) = handle.as_deref() {
+            return self.attr_direct(ino, P::FStat { fh: *fh }, reply);
+        }
+        let Some(c) = self.cached.clone() else {
+            return match path {
+                Some(path) => self.attr_direct(ino, P::Stat { path: bytes(&path) }, reply),
+                None => reply.error(ENOENT),
+            };
+        };
+        let fallback = handle.as_deref().and_then(|h| handle_attr(&c, h));
+        let Some(path) = path else {
+            // Deleted while open: answer from the open handle.
+            return match fallback {
+                Some(a) => reply.attr(&ttl(), &to_fuse(ino, &a, self.idmap)),
+                None => reply.error(ENOENT),
+            };
+        };
+        let idmap = self.idmap;
+        self.rt.spawn(async move {
+            match c.stat(&bytes(&path)).await {
+                Ok(node) => reply.attr(&ttl(), &to_fuse(ino, &c.effective(ino, &node), idmap)),
+                Err(errno) => match fallback {
+                    Some(a) => reply.attr(&ttl(), &to_fuse(ino, &a, idmap)),
+                    None => reply.error(errno),
+                },
+            }
+        });
+    }
+
+    fn setattr(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        _ctime: Option<SystemTime>,
+        fh: Option<u64>,
+        _crtime: Option<SystemTime>,
+        _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>,
+        _flags: Option<u32>,
+        reply: ReplyAttr,
+    ) {
+        self.upload_closed();
+        let idmap = self.idmap;
+        let (uid, gid) = (uid.map(|u| idmap.to_remote_uid(u)), gid.map(|g| idmap.to_remote_gid(g)));
+        let (atime, mtime) = (atime.map(set_time), mtime.map(set_time));
+        let path = self.path(ino);
+        let handle = fh.and_then(|fh| self.handles.get(fh)).or_else(|| self.handles.any_for(ino));
+        let server_fh = match handle.as_deref() {
+            Some(Handle::Direct { fh }) => Some(*fh),
+            _ => None,
+        };
+
+        if let (Some(c), None) = (self.cached.clone(), server_fh) {
+            match path {
+                Some(path) => {
+                    self.rt.spawn(async move {
+                        match c.setattr(ino, &bytes(&path), mode, uid, gid, size, atime, mtime).await {
+                            Ok(a) => reply.attr(&ttl(), &to_fuse(ino, &a, idmap)),
+                            Err(errno) => reply.error(errno),
+                        }
+                    });
+                }
+                // Deleted while open: only the content can still change.
+                None => match handle.as_deref() {
+                    Some(h @ Handle::Cached { obj, .. }) => {
+                        if let Some(size) = size {
+                            if let Err(e) = c.truncate_obj(obj, None, size) {
+                                return reply.error(e);
+                            }
+                        }
+                        match handle_attr(&c, h) {
+                            Some(a) => reply.attr(&ttl(), &to_fuse(ino, &a, idmap)),
+                            None => reply.error(ENOENT),
+                        }
+                    }
+                    _ => reply.error(ENOENT),
+                },
+            }
+            return;
+        }
+
+        // Direct: an unlinked file can only be changed through its handle;
+        // the server then ignores the (empty) path.
+        if path.is_none() && server_fh.is_none() {
+            return reply.error(ENOENT);
+        }
+        let request = P::SetAttr {
+            path: path.as_deref().map(bytes).unwrap_or_default(),
+            fh: server_fh,
+            mode,
+            uid,
+            gid,
+            size,
+            atime,
+            mtime,
+        };
+        self.attr_direct(ino, request, reply);
+    }
+
+    fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
+        let Some(path) = self.path(ino) else {
+            return reply.error(ENOENT);
+        };
+        let (rpc, cached) = (self.rpc.clone(), self.cached.clone());
+        self.rt.spawn(async move {
+            let result = match &cached {
+                Some(c) => c.readlink(&bytes(&path)).await,
+                None => match rpc.call(P::ReadLink { path: bytes(&path) }).await {
+                    Ok(Response::Link(target)) => Ok(target),
+                    Ok(_) => Err(EIO),
+                    Err(e) => Err(e),
+                },
+            };
+            match result {
+                Ok(target) => reply.data(&target),
+                Err(errno) => reply.error(errno),
+            }
+        });
+    }
+
+    fn mknod(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        rdev: u32,
+        reply: ReplyEntry,
+    ) {
+        let Some(path) = self.child(parent, name) else {
+            return reply.error(ENOENT);
+        };
+        let mode = mode & !umask;
+        if self.cached.is_some() {
+            return self.cached_entry(path, reply, move |c, p| async move { c.mknod(&p, mode, rdev).await });
+        }
+        let request = P::Mknod { path: bytes(&path), mode, rdev };
+        self.entry(path, request, reply);
+    }
+
+    fn mkdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, mode: u32, umask: u32, reply: ReplyEntry) {
+        let Some(path) = self.child(parent, name) else {
+            return reply.error(ENOENT);
+        };
+        let mode = mode & !umask;
+        if self.cached.is_some() {
+            return self.cached_entry(path, reply, move |c, p| async move { c.mkdir(&p, mode).await });
+        }
+        let request = P::Mkdir { path: bytes(&path), mode };
+        self.entry(path, request, reply);
+    }
+
+    fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let Some(path) = self.child(parent, name) else {
+            return reply.error(ENOENT);
+        };
+        let raw = bytes(&path);
+        if self.cached.is_some() {
+            return self.cached_empty(reply, move |c| async move { c.unlink(&raw).await }, move |inodes| inodes.removed(&path));
+        }
+        self.empty(P::Unlink { path: raw, expect: None }, reply, move |inodes| inodes.removed(&path));
+    }
+
+    fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let Some(path) = self.child(parent, name) else {
+            return reply.error(ENOENT);
+        };
+        let raw = bytes(&path);
+        if self.cached.is_some() {
+            return self.cached_empty(reply, move |c| async move { c.rmdir(&raw).await }, move |inodes| inodes.removed(&path));
+        }
+        self.empty(P::Rmdir { path: raw }, reply, move |inodes| inodes.removed(&path));
+    }
+
+    fn symlink(&mut self, _req: &Request<'_>, parent: u64, link_name: &OsStr, target: &Path, reply: ReplyEntry) {
+        let Some(path) = self.child(parent, link_name) else {
+            return reply.error(ENOENT);
+        };
+        let target = bytes(target);
+        if self.cached.is_some() {
+            return self.cached_entry(path, reply, move |c, p| async move { c.symlink(&p, &target).await });
+        }
+        let request = P::Symlink { target, path: bytes(&path) };
+        self.entry(path, request, reply);
+    }
+
+    fn rename(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        newparent: u64,
+        newname: &OsStr,
+        flags: u32,
+        reply: ReplyEmpty,
+    ) {
+        let (Some(from), Some(to)) = (self.child(parent, name), self.child(newparent, newname)) else {
+            return reply.error(ENOENT);
+        };
+        let (raw_from, raw_to) = (bytes(&from), bytes(&to));
+        let update_inodes = move |inodes: &mut Inodes| {
+            if flags & libc::RENAME_EXCHANGE != 0 {
+                inodes.exchanged(&from, &to);
+            } else {
+                inodes.renamed(&from, &to);
+            }
+        };
+        if self.cached.is_some() {
+            let (c, inodes) = (self.cached.clone().expect("cache mode"), self.inodes.clone());
+            self.upload_closed();
+            self.rt.spawn(async move {
+                match c.rename(&raw_from, &raw_to, flags).await {
+                    Ok(moved) => {
+                        if moved {
+                            update_inodes(&mut inodes.lock().unwrap());
+                        }
+                        reply.ok();
+                    }
+                    Err(errno) => reply.error(errno),
+                }
+            });
+            return;
+        }
+        let request = P::Rename { from: raw_from, to: raw_to, flags, to_guard: proto::Guard::Any };
+        self.empty(request, reply, update_inodes);
+    }
+
+    fn link(&mut self, _req: &Request<'_>, ino: u64, newparent: u64, newname: &OsStr, reply: ReplyEntry) {
+        let (Some(from), Some(to)) = (self.path(ino), self.child(newparent, newname)) else {
+            return reply.error(ENOENT);
+        };
+        if self.cached.is_some() {
+            let from = bytes(&from);
+            return self.cached_entry(to, reply, move |c, p| async move { c.link(&from, &p).await });
+        }
+        let request = P::Link { from: bytes(&from), to: bytes(&to) };
+        self.entry(to, request, reply);
+    }
+
+    fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
+        if self.read_only && flags & libc::O_ACCMODE != libc::O_RDONLY {
+            return reply.error(EROFS);
+        }
+        let Some(path) = self.path(ino) else {
+            return reply.error(ENOENT);
+        };
+        let (rpc, cached, handles, kept) = (self.rpc.clone(), self.cached.clone(), self.handles.clone(), self.kept.clone());
+        let append = flags & libc::O_APPEND != 0;
+        self.rt.spawn(async move {
+            let mut keep = false;
+            let path = bytes(&path);
+            let opened = match &cached {
+                Some(c) => c.open(ino, &path, flags).await,
+                None => match rpc.call(P::Open { path: path.clone(), flags }).await {
+                    Ok(Response::Opened { fh }) => Ok(Opened::Direct(fh)),
+                    Ok(_) => Err(EIO),
+                    Err(e) => Err(e),
+                },
+            };
+            let handle = match opened {
+                Ok(Opened::Direct(fh)) => Handle::Direct { fh },
+                Ok(Opened::Cached(obj)) => {
+                    let c = cached.as_ref().expect("cached open");
+                    let attr = c.cache.get(&path).map(|n| n.attr).unwrap_or_else(|| blank_attr(Kind::File));
+                    // The same content as last time this inode was opened:
+                    // the kernel may keep the pages it already has.
+                    let content = c.content_key(&obj);
+                    keep = kept.lock().unwrap().insert(ino, content) == Some(content);
+                    Handle::Cached { obj, append, attr }
+                }
+                Err(errno) => return reply.error(errno),
+            };
+            let flags = if keep { fuser::consts::FOPEN_KEEP_CACHE } else { 0 };
+            reply.opened(handles.add(ino, handle), flags);
+        });
+    }
+
+    fn create(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        flags: i32,
+        reply: ReplyCreate,
+    ) {
+        let Some(path) = self.child(parent, name) else {
+            return reply.error(ENOENT);
+        };
+        self.upload_closed();
+        let mode = mode & !umask;
+        let append = flags & libc::O_APPEND != 0;
+        let (rpc, cached, inodes, handles, idmap) =
+            (self.rpc.clone(), self.cached.clone(), self.inodes.clone(), self.handles.clone(), self.idmap);
+        self.rt.spawn(async move {
+            let Some(c) = cached else {
+                return match rpc.call(P::Create { path: bytes(&path), mode, flags }).await {
+                    Ok(Response::Created { fh, attr }) => {
+                        let ino = inodes.lock().unwrap().entry_ino(&path);
+                        let fh = handles.add(ino, Handle::Direct { fh });
+                        reply.created(&ttl(), &to_fuse(ino, &attr, idmap), 0, fh, 0);
+                    }
+                    Ok(_) => reply.error(EIO),
+                    Err(errno) => reply.error(errno),
+                };
+            };
+            let raw = bytes(&path);
+            let ino_for = {
+                let (inodes, path) = (inodes.clone(), path.clone());
+                move || inodes.lock().unwrap().entry_ino(&path)
+            };
+            match c.create(ino_for, &raw, mode).await {
+                Ok((ino, obj, attr)) => {
+                    let fh = handles.add(ino, Handle::Cached { obj, append, attr: attr.clone() });
+                    reply.created(&ttl(), &to_fuse(ino, &attr, idmap), 0, fh, 0);
+                }
+                // It exists after all (our cache said it didn't): without
+                // O_EXCL, that just means open it.
+                Err(libc::EEXIST) if flags & libc::O_EXCL == 0 => {
+                    let node = match c.stat(&raw).await {
+                        Ok(node) => node,
+                        Err(e) => return reply.error(e),
+                    };
+                    let ino = inodes.lock().unwrap().entry_ino(&path);
+                    let handle = match c.open(ino, &raw, flags & !libc::O_CREAT).await {
+                        Ok(Opened::Cached(obj)) => Handle::Cached { obj, append, attr: node.attr.clone() },
+                        Ok(Opened::Direct(fh)) => Handle::Direct { fh },
+                        Err(e) => return reply.error(e),
+                    };
+                    let fh = handles.add(ino, handle);
+                    reply.created(&ttl(), &to_fuse(ino, &c.effective(ino, &node), idmap), 0, fh, 0);
+                }
+                Err(errno) => reply.error(errno),
+            }
+        });
+    }
+
+    fn read(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        size: u32,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        reply: ReplyData,
+    ) {
+        let Some(handle) = self.handles.get(fh) else {
+            return reply.error(EBADF);
+        };
+        match &*handle {
+            Handle::Cached { obj, .. } => {
+                let c = self.cached.clone().expect("cached handle");
+                let offset = offset.max(0) as u64;
+                if c.has(obj, offset, u64::from(size)) {
+                    // All here: answer at once (unless reset meanwhile).
+                    match c.read(obj, offset, size) {
+                        Ok(data) => {
+                            reply.data(&data);
+                            if c.is_partial(obj) {
+                                let path = self.path(ino).map(|p| bytes(&p));
+                                let _runtime = self.rt.enter(); // it may start fetching
+                                c.read_ahead(obj, path.as_deref(), offset, size);
+                            }
+                            return;
+                        }
+                        Err(crate::cached::NOT_HERE) => {}
+                        Err(errno) => return reply.error(errno),
+                    }
+                }
+                let (obj, path) = (obj.clone(), self.path(ino).map(|p| bytes(&p)));
+                self.rt.spawn(async move {
+                    match c.read_fetching(&obj, path.as_deref(), offset, size).await {
+                        Ok(data) => reply.data(&data),
+                        Err(errno) => reply.error(errno),
+                    }
+                });
+            }
+            Handle::Direct { fh } => {
+                let (rpc, fh) = (self.rpc.clone(), *fh);
+                self.rt.spawn(async move {
+                    match rpc.call(P::Read { fh, offset: offset.max(0) as u64, size }).await {
+                        Ok(Response::Data(data)) => reply.data(&data),
+                        Ok(_) => reply.error(EIO),
+                        Err(errno) => reply.error(errno),
+                    }
+                });
+            }
+        }
+    }
+
+    fn write(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        data: &[u8],
+        write_flags: u32,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        reply: ReplyWrite,
+    ) {
+        let Some(handle) = self.handles.get(fh) else {
+            return reply.error(EBADF);
+        };
+        match &*handle {
+            Handle::Cached { obj, append, .. } => {
+                let c = self.cached.clone().expect("cached handle");
+                let path = self.path(ino).map(|p| bytes(&p));
+                // Pages written back from a shared mmap (FUSE_WRITE_CACHE)
+                // go where they belong, even through an O_APPEND handle.
+                const FUSE_WRITE_CACHE: u32 = 1;
+                let append = *append && write_flags & FUSE_WRITE_CACHE == 0;
+                let offset = offset.max(0) as u64;
+                // Inline only if nothing slow is needed: not fetching the rest
+                // of the file, not copying it (an upload of it is queued).
+                if c.is_complete(obj) && !c.needs_copy(obj) {
+                    match c.write(obj, path.as_deref(), offset, data, append) {
+                        Ok(n) => reply.written(n),
+                        Err(errno) => reply.error(errno),
+                    }
+                    return;
+                }
+                // The first write to a partly fetched file fetches the rest.
+                let (obj, data) = (obj.clone(), data.to_vec());
+                self.rt.spawn(async move {
+                    match c.write_fetching(&obj, path.as_deref(), offset, &data, append).await {
+                        Ok(n) => reply.written(n),
+                        Err(errno) => reply.error(errno),
+                    }
+                });
+            }
+            Handle::Direct { fh } => {
+                let request = P::Write { fh: *fh, offset: offset.max(0) as u64, data: data.to_vec() };
+                let rpc = self.rpc.clone();
+                self.rt.spawn(async move {
+                    match rpc.call(request).await {
+                        Ok(Response::Written(n)) => reply.written(n),
+                        Ok(_) => reply.error(EIO),
+                        Err(errno) => reply.error(errno),
+                    }
+                });
+            }
+        }
+    }
+
+    /// Called on every close() of a file descriptor. RELEASE (which
+    /// uploads) comes later and asynchronously, so a rename or link right
+    /// after close() could reach the queue before the content: note the
+    /// close, and any such change uploads the content first.
+    fn flush(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, _lock_owner: u64, reply: ReplyEmpty) {
+        if let Some(Handle::Cached { obj, .. }) = self.handles.get(fh).as_deref() {
+            self.cached.as_ref().expect("cached handle").note_closed(obj);
+        }
+        reply.ok();
+    }
+
+    fn fsync(&mut self, _req: &Request<'_>, ino: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
+        self.upload_closed();
+        let Some(handle) = self.handles.get(fh) else {
+            return reply.error(EBADF);
+        };
+        let path = self.path(ino).map(|p| bytes(&p));
+        let (rpc, cached) = (self.rpc.clone(), self.cached.clone());
+        self.rt.spawn(async move {
+            let result = match (&*handle, &cached) {
+                (Handle::Cached { obj, .. }, Some(c)) => c.fsync(Some(obj), path.as_deref()).await,
+                (Handle::Direct { fh }, _) => rpc.call(P::Fsync { fh: *fh, datasync }).await.map(|_| ()),
+                _ => Err(EIO),
+            };
+            match result {
+                Ok(()) => reply.ok(),
+                Err(errno) => reply.error(errno),
+            }
+        });
+    }
+
+    fn release(
+        &mut self,
+        _req: &Request<'_>,
+        _ino: u64,
+        fh: u64,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        let Some((ino, handle)) = self.handles.remove(fh) else {
+            return reply.ok();
+        };
+        match &*handle {
+            Handle::Cached { obj, .. } => {
+                // Queues the upload (if the content changed); never waits.
+                let path = self.path(ino).map(|p| bytes(&p));
+                self.cached.as_ref().expect("cached handle").release(ino, obj, path.as_deref());
+                reply.ok();
+            }
+            Handle::Direct { fh } => {
+                // close() shouldn't wait on the network.
+                reply.ok();
+                let (rpc, fh) = (self.rpc.clone(), *fh);
+                self.rt.spawn(async move {
+                    let _ = rpc.call(P::Release { fh }).await;
+                });
+            }
+        }
+    }
+
+    /// fsync() on a directory, e.g. `sync ~/mnt`: upload every change made
+    /// so far, including to files still open, and wait until the server has
+    /// them all.
+    fn fsyncdir(&mut self, _req: &Request<'_>, _ino: u64, _fh: u64, _datasync: bool, reply: ReplyEmpty) {
+        if std::env::var_os("MOSHFS_TEST_TRACE").is_some() {
+            say!("moshfs: [trace] {:.3} fsyncdir", crate::cache::now_ms() as f64 / 1000.0);
+        }
+        let Some(c) = self.cached.clone() else {
+            // Nothing is held back without the cache; just flush the server.
+            let rpc = self.rpc.clone();
+            self.rt.spawn(async move {
+                match rpc.call(P::SyncPath { path: None }).await {
+                    Ok(_) => reply.ok(),
+                    Err(errno) => reply.error(errno),
+                }
+            });
+            return;
+        };
+        let inodes = self.inodes.clone();
+        c.flush_open(Duration::ZERO, |ino| inodes.lock().unwrap().path(ino).map(|p| bytes(&p)));
+        self.rt.spawn(async move {
+            match c.fsync(None, None).await {
+                Ok(()) => reply.ok(),
+                Err(errno) => reply.error(errno),
+            }
+        });
+    }
+
+    fn opendir(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
+        let Some(path) = self.path(ino) else {
+            return reply.error(ENOENT);
+        };
+        let (rpc, cached, inodes, dirs, next_dh, idmap) =
+            (self.rpc.clone(), self.cached.clone(), self.inodes.clone(), self.dirs.clone(), self.next_dh.clone(), self.idmap);
+        self.rt.spawn(async move {
+            // (name, kind, cached node, server attributes)
+            let entries: Vec<(Vec<u8>, Kind, Option<crate::cache::Node>, Option<Attr>)> = match &cached {
+                Some(c) => match c.list(&bytes(&path)).await {
+                    Ok(children) => children.into_iter().map(|(name, node)| (name, node.attr.kind, Some(node), None)).collect(),
+                    Err(errno) => return reply.error(errno),
+                },
+                None => match rpc.call(P::ReadDir { path: bytes(&path) }).await {
+                    Ok(Response::Entries(entries)) => entries.into_iter().map(|e| (e.name, e.kind, None, e.attr)).collect(),
+                    Ok(_) => return reply.error(EIO),
+                    Err(errno) => return reply.error(errno),
+                },
+            };
+            let listing: DirListing = {
+                let mut inodes = inodes.lock().unwrap();
+                let parent_ino = path.parent().map_or(ROOT_INO, |p| inodes.ino_for(p));
+                let mut listing = vec![
+                    (ino, FileType::Directory, OsString::from("."), None),
+                    (parent_ino, FileType::Directory, OsString::from(".."), None),
+                ];
+                for (name, kind, node, attr) in entries {
+                    let name = OsString::from_vec(name);
+                    let child = inodes.ino_for(&path.join(&name));
+                    let attr = match (&cached, node, attr) {
+                        (Some(c), Some(node), _) => Some(to_fuse(child, &c.effective(child, &node), idmap)),
+                        (_, _, Some(a)) => Some(to_fuse(child, &a, idmap)),
+                        _ => None,
+                    };
+                    listing.push((child, file_type(kind), name, attr));
+                }
+                listing
+            };
+            let dh = next_dh.fetch_add(1, Ordering::SeqCst);
+            dirs.lock().unwrap().insert(dh, listing);
+            reply.opened(dh, 0);
+        });
+    }
+
+    fn readdir(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, offset: i64, mut reply: ReplyDirectory) {
+        let dirs = self.dirs.lock().unwrap();
+        let Some(listing) = dirs.get(&fh) else {
+            return reply.error(EBADF);
+        };
+        for (i, (ino, kind, name, _)) in listing.iter().enumerate().skip(offset.max(0) as usize) {
+            if reply.add(*ino, (i + 1) as i64, *kind, name) {
+                break; // reply buffer is full; the kernel will ask again
+            }
+        }
+        reply.ok();
+    }
+
+    /// A listing with every entry's attributes, so `ls -l` needs no lookup
+    /// per entry. Each entry given counts as a lookup (the kernel forgets
+    /// them later), except "." and "..".
+    fn readdirplus(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, offset: i64, mut reply: fuser::ReplyDirectoryPlus) {
+        let dirs = self.dirs.lock().unwrap();
+        let Some(listing) = dirs.get(&fh) else {
+            return reply.error(EBADF);
+        };
+        let mut inodes = self.inodes.lock().unwrap();
+        for (i, (ino, kind, name, attr)) in listing.iter().enumerate().skip(offset.max(0) as usize) {
+            let dot = name == "." || name == "..";
+            // Unknown attributes: a placeholder the kernel won't keep.
+            let (attr, valid) = match attr {
+                Some(a) => (*a, ttl()),
+                None => {
+                    let mut blank = to_fuse(*ino, &blank_attr(Kind::File), self.idmap);
+                    blank.kind = *kind;
+                    (blank, Duration::ZERO)
+                }
+            };
+            if reply.add(*ino, (i + 1) as i64, name, &valid, &attr, 0) {
+                break; // reply buffer is full; the kernel will ask again
+            }
+            if !dot {
+                *inodes.lookups.entry(*ino).or_insert(0) += 1;
+            }
+        }
+        reply.ok();
+    }
+
+    fn forget(&mut self, _req: &Request<'_>, ino: u64, nlookup: u64) {
+        self.inodes.lock().unwrap().forget(ino, nlookup);
+    }
+
+    fn releasedir(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, _flags: i32, reply: ReplyEmpty) {
+        self.dirs.lock().unwrap().remove(&fh);
+        reply.ok();
+    }
+
+    fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
+        let (rpc, cached) = (self.rpc.clone(), self.cached.clone());
+        self.rt.spawn(async move {
+            let result = match &cached {
+                Some(c) => c.statfs().await,
+                None => rpc.call(P::StatFs).await,
+            };
+            match result {
+                Ok(Response::StatFs(s)) => {
+                    reply.statfs(s.blocks, s.bfree, s.bavail, s.files, s.ffree, s.bsize, s.namelen, s.frsize)
+                }
+                Ok(_) => reply.error(EIO),
+                Err(errno) => reply.error(errno),
+            }
+        });
+    }
+
+    fn destroy(&mut self) {
+        // Called after unmount, on the FUSE thread (not a runtime worker).
+        self.phase.store(PHASE_STOPPING, Ordering::SeqCst);
+        if let Some(c) = &self.cached {
+            let queued = c.up.queued();
+            if queued > 0 {
+                say!(
+                    "moshfs: uploading {queued} queued change(s) before exiting; \
+                     press Ctrl-C again to keep them for the next mount instead"
+                );
+                let mut abort = self.abort.clone();
+                self.rt.block_on(async {
+                    tokio::select! {
+                        _ = c.up.drain() => say!("moshfs: all changes uploaded"),
+                        _ = abort.wait_for(|&a| a) => say!(
+                            "moshfs: {} change(s) kept in the cache; they will be uploaded when you next mount this directory",
+                            c.up.queued()
+                        ),
+                    }
+                });
+            }
+        }
+        self.rt.block_on(self.rpc.shutdown());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    /// The exact bytes sent to the server. (PathBuf's == ignores a trailing
+    /// slash, which hid a bug here once.)
+    fn wire(t: &Inodes, ino: u64) -> Option<String> {
+        t.path(ino).map(|p| String::from_utf8(bytes(&p)).unwrap())
+    }
+
+    #[test]
+    fn rename_moves_a_whole_subtree() {
+        let mut t = Inodes::new();
+        let dir = t.ino_for(&p("a"));
+        let file = t.ino_for(&p("a/b/c.txt"));
+        let sibling = t.ino_for(&p("ab")); // shares a string prefix, not a path prefix
+        t.renamed(&p("a"), &p("x/y"));
+        assert_eq!(wire(&t, dir).as_deref(), Some("x/y"));
+        assert_eq!(wire(&t, file).as_deref(), Some("x/y/b/c.txt"));
+        assert_eq!(wire(&t, sibling).as_deref(), Some("ab"));
+        assert_eq!(t.inos.get(&p("a")), None);
+    }
+
+    #[test]
+    fn rename_over_an_existing_file_forgets_it() {
+        let mut t = Inodes::new();
+        let src = t.ino_for(&p("new"));
+        let old = t.ino_for(&p("target"));
+        t.renamed(&p("new"), &p("target"));
+        assert_eq!(wire(&t, src).as_deref(), Some("target"));
+        assert_eq!(t.path(old), None);
+    }
+
+    #[test]
+    fn exchange_swaps_two_subtrees() {
+        let mut t = Inodes::new();
+        let a = t.ino_for(&p("a/f"));
+        let b = t.ino_for(&p("b/g"));
+        let (dir_a, dir_b) = (t.ino_for(&p("a")), t.ino_for(&p("b")));
+        t.exchanged(&p("a"), &p("b"));
+        assert_eq!(wire(&t, dir_a).as_deref(), Some("b"));
+        assert_eq!(wire(&t, dir_b).as_deref(), Some("a"));
+        assert_eq!(wire(&t, a).as_deref(), Some("b/f"));
+        assert_eq!(wire(&t, b).as_deref(), Some("a/g"));
+    }
+
+    #[test]
+    fn removing_forgets_descendants() {
+        let mut t = Inodes::new();
+        let f = t.ino_for(&p("d/f"));
+        t.removed(&p("d"));
+        assert_eq!(t.path(f), None);
+        assert_eq!(t.path(ROOT_INO), Some(p("")));
+    }
+}

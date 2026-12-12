@@ -1,0 +1,31 @@
+# Build output (Cargo.lock is kept: this is a binary crate)
+/target/
+**/*.rs.bk
+*.pdb
+
+# Profiling output
+perf.data
+perf.data.old
+flamegraph.svg
+*.profraw
+*.profdata
+
+# Logs and local test leftovers
+*.log
+/mnt/
+/cache/
+
+# Secrets and machine-specific settings
+.env
+.env.*
+*.pem
+*.key
+.claude/settings.local.json
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
