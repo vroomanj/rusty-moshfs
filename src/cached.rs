@@ -24,7 +24,7 @@ use crate::client::Rpc;
 use crate::proto::{Attr, Guard, Kind, Patch, Request, Response, SetTime, Version};
 use crate::sync::Uploader;
 use futures_util::stream::{self, StreamExt};
-use std::collections::HashMap;
+use foldhash::{HashMap, HashMapExt};
 use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::{Arc, Mutex};

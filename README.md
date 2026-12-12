@@ -175,6 +175,9 @@ How it gets there:
   itself; only those that must wait (for the server) are handed to other
   threads. The server runs the client's ordered changes on one thread, one
   straight after another, rather than waking a waiting task for each.
+- In-memory lookups use hash maps with foldhash (fast, seeded per process)
+  rather than SipHash or ordered maps; queueing a change copies its paths
+  only where it must.
 - The cache works in memory and saves in the background, so file
   operations never wait for the database; repeated changes to one item are
   saved once, and a change uploaded within a few milliseconds of being made
@@ -183,8 +186,8 @@ How it gets there:
 - Requests and replies of 512 bytes or more are compressed with zstd
   (level 1) when that makes them noticeably smaller: text and source code
   shrink 2.5-3.5x (more when files repeat), at several hundred MB/s.
-  Already-compressed data (photos, video, archives) goes as it is, after a
-  quick check. Decompression never produces more than a message may hold.
+  Already-compressed data (photos, video, archives) goes as it is: for
+  long messages, a 16 KiB sample decides whether the rest is tried. Decompression never produces more than a message may hold.
 - Both ends ask for 8 MiB UDP socket buffers. Linux's default limit is
   208 KiB (about 90 packets): a burst bigger than that is dropped, and QUIC
   slows down on any loss. The client says so when it gets less than 2 MiB;

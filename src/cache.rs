@@ -19,12 +19,12 @@ use crate::proto::{self, Attr, Patch, Request, Version};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use foldhash::{HashMap, HashMapExt, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -80,6 +80,24 @@ impl Op {
                 | Request::Rmdir { path }
                 | Request::Symlink { path, .. }
                 | Request::CreateFile { path, .. } => vec![path.clone()],
+                _ => vec![],
+            },
+        }
+    }
+
+    /// `paths`, borrowed rather than copied.
+    pub fn path_slices(&self) -> Vec<&[u8]> {
+        match self {
+            Op::Store { path, .. } => vec![path],
+            Op::Request { request: r, .. } => match r {
+                Request::Rename { from, to, .. } | Request::Link { from, to } => vec![from, to],
+                Request::SetAttr { path, .. }
+                | Request::Mkdir { path, .. }
+                | Request::Mknod { path, .. }
+                | Request::Unlink { path, .. }
+                | Request::Rmdir { path }
+                | Request::Symlink { path, .. }
+                | Request::CreateFile { path, .. } => vec![path],
                 _ => vec![],
             },
         }
@@ -241,30 +259,22 @@ fn parent_of(path: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-/// The key range holding everything strictly below `path`: [path/, path0).
-fn below(path: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    if path.is_empty() {
-        return (Vec::new(), vec![0xff; 1]); // the root: everything (but "" itself sorts first)
-    }
-    let mut lo = path.to_vec();
-    lo.push(b'/');
-    let mut hi = path.to_vec();
-    hi.push(b'/' + 1);
-    (lo, hi)
-}
-
 /// Changes are written to disk this long after the first one, together
 /// (sooner when someone waits for them: fsync, sync, unmount).
 const SAVE_DELAY: Duration = Duration::from_millis(5);
 
 /// Everything the cache knows, in memory. File operations work on this
 /// alone; a background thread saves changes to the database (see `Saver`).
+/// (Hash maps use foldhash, seeded per process: much faster than the
+/// standard SipHash for paths, and still not predictable from outside.)
 #[derive(Default)]
 struct Mem {
-    nodes: BTreeMap<Vec<u8>, Node>,
+    nodes: HashMap<Vec<u8>, Node>,
     /// nid -> path.
     by_nid: HashMap<u64, Vec<u8>>,
-    /// Directory path -> names of its cached children.
+    /// Directory path -> names under it that are cached, or have cached
+    /// items below them (so every cached item can be reached from every
+    /// directory above it, cached or not: `subtree` walks this).
     children: HashMap<Vec<u8>, BTreeSet<Vec<u8>>>,
     /// Server inode -> nids (the names of a hard-linked file).
     by_ino: HashMap<u64, HashSet<u64>>,
@@ -327,6 +337,14 @@ fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {
     p
 }
 
+/// "a/b" -> "a", "a" -> "" (the root), "" -> None.
+fn parent_slice(path: &[u8]) -> Option<&[u8]> {
+    if path.is_empty() {
+        return None;
+    }
+    Some(path.iter().rposition(|&b| b == b'/').map_or(&b""[..], |i| &path[..i]))
+}
+
 fn name_of(path: &[u8]) -> &[u8] {
     match path.iter().rposition(|&b| b == b'/') {
         Some(i) => &path[i + 1..],
@@ -337,9 +355,7 @@ fn name_of(path: &[u8]) -> &[u8] {
 impl Mem {
     /// Add a node at a free path, with a nid no other node has.
     fn insert(&mut self, path: Vec<u8>, node: Node) {
-        if let Some(parent) = parent_of(&path) {
-            self.children.entry(parent).or_default().insert(name_of(&path).to_vec());
-        }
+        self.link(&path);
         if node.attr.ino != 0 {
             self.by_ino.entry(node.attr.ino).or_default().insert(node.nid);
         }
@@ -347,20 +363,62 @@ impl Mem {
             self.by_object.entry(object).or_default().insert(node.nid);
         }
         self.by_nid.insert(node.nid, path.clone());
-        self.unsaved.nodes.insert(path.clone());
+        self.note_unsaved(&path);
         self.nodes.insert(path, node);
+    }
+
+    /// `path` changed since the last save (copied only the first time).
+    fn note_unsaved(&mut self, path: &[u8]) {
+        if !self.unsaved.nodes.contains(path) {
+            self.unsaved.nodes.insert(path.to_vec());
+        }
+    }
+
+    /// Record `path` under its parent, and the parent under its own, up to
+    /// the first directory that was already linked.
+    fn link(&mut self, path: &[u8]) {
+        let mut p = path;
+        while let Some(parent) = parent_slice(p) {
+            let name = name_of(p);
+            let parent_was_linked = match self.children.get_mut(parent) {
+                Some(names) if !names.is_empty() => {
+                    if !names.contains(name) {
+                        names.insert(name.to_vec());
+                    }
+                    true
+                }
+                _ => {
+                    self.children.entry(parent.to_vec()).or_default().insert(name.to_vec());
+                    false
+                }
+            };
+            if parent_was_linked {
+                break;
+            }
+            p = parent;
+        }
+    }
+
+    /// Undo `link` for `path` (which no longer has a node) as far up as
+    /// nothing else needs it.
+    fn unlink(&mut self, path: &[u8]) {
+        let mut p = path;
+        loop {
+            if self.nodes.contains_key(p) || self.children.get(p).is_some_and(|n| !n.is_empty()) {
+                return; // still a node, or still has items below
+            }
+            self.children.remove(p);
+            let Some(parent) = parent_slice(p) else { return };
+            if let Some(names) = self.children.get_mut(parent) {
+                names.remove(name_of(p));
+            }
+            p = parent;
+        }
     }
 
     fn remove(&mut self, path: &[u8]) -> Option<Node> {
         let node = self.nodes.remove(path)?;
-        if let Some(parent) = parent_of(path) {
-            if let Some(names) = self.children.get_mut(&parent) {
-                names.remove(name_of(path));
-                if names.is_empty() {
-                    self.children.remove(&parent);
-                }
-            }
-        }
+        self.unlink(path);
         if let Some(nids) = self.by_ino.get_mut(&node.attr.ino) {
             nids.remove(&node.nid);
             if nids.is_empty() {
@@ -373,7 +431,7 @@ impl Mem {
         if self.by_nid.get(&node.nid).is_some_and(|p| p == path) {
             self.by_nid.remove(&node.nid);
         }
-        self.unsaved.nodes.insert(path.to_vec());
+        self.note_unsaved(path);
         Some(node)
     }
 
@@ -386,17 +444,19 @@ impl Mem {
         }
     }
 
-    /// The paths of `path` and everything below it.
+    /// The paths of `path` and everything below it that are cached.
     fn subtree(&self, path: &[u8]) -> Vec<Vec<u8>> {
-        if path.is_empty() {
-            return self.nodes.keys().cloned().collect();
+        let mut found = Vec::new();
+        let mut todo = vec![path.to_vec()];
+        while let Some(p) = todo.pop() {
+            if let Some(names) = self.children.get(&p) {
+                todo.extend(names.iter().map(|name| join(&p, name)));
+            }
+            if self.nodes.contains_key(&p) {
+                found.push(p);
+            }
         }
-        let (lo, hi) = below(path);
-        let mut paths: Vec<Vec<u8>> = self.nodes.range(lo..hi).map(|(p, _)| p.clone()).collect();
-        if self.nodes.contains_key(path) {
-            paths.push(path.to_vec());
-        }
-        paths
+        found
     }
 
     fn put(&mut self, path: &[u8], mut node: Node, unlink: &mut Vec<u64>) -> u64 {
@@ -447,7 +507,7 @@ impl Mem {
                 self.release_object(old, unlink);
             }
         }
-        self.unsaved.nodes.insert(path.to_vec());
+        self.note_unsaved(path);
         true
     }
 
@@ -493,6 +553,8 @@ pub struct Cache {
 
 struct Shared {
     mem: Mutex<Mem>,
+    /// Set by the first change since the saver last looked (see `changed`).
+    flagged: std::sync::atomic::AtomicBool,
     save: Mutex<SaveState>,
     saved: Condvar,
 }
@@ -525,6 +587,11 @@ pub fn save_before_exit() {
 impl Shared {
     /// Wake the saver: something changed.
     fn changed(&self) {
+        // Once flagged, later changes needn't take the lock: the saver
+        // clears the flag before it looks, so it will see them.
+        if self.flagged.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         let mut s = self.save.lock().unwrap();
         if !s.changed {
             s.changed = true;
@@ -564,6 +631,7 @@ fn saver(shared: Arc<Shared>, db: Connection) {
                 s = shared.saved.wait_timeout_while(s, SAVE_DELAY, |s| s.requested == s.done && !s.stop).unwrap().0;
             }
             s.changed = false;
+            shared.flagged.store(false, std::sync::atomic::Ordering::SeqCst);
             (s.requested, s.stop)
         };
         let ok = save(&shared, &db);
@@ -775,6 +843,7 @@ impl Cache {
 
         let shared = Arc::new(Shared {
             mem: Mutex::new(mem),
+            flagged: std::sync::atomic::AtomicBool::new(false),
             save: Mutex::new(SaveState { ok: true, ..SaveState::default() }),
             saved: Condvar::new(),
         });
@@ -1548,6 +1617,24 @@ mod tests {
         c.update(b"f", |n| n.object = Some(new));
         assert!(!c.object_path(old).exists(), "the old content is no longer used");
         assert!(c.object_path(new).exists());
+        drop(c);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn subtrees_include_items_whose_parent_isnt_cached() {
+        let (c, dir) = temp_cache();
+        c.put(b"a/b/c", &node()); // neither "a" nor "a/b" is cached
+        c.put(b"a/x", &node());
+        c.put(b"ab/y", &node());
+        c.rename_tree(b"a", b"z");
+        assert!(c.get(b"z/b/c").is_some() && c.get(b"z/x").is_some());
+        assert!(c.get(b"a/b/c").is_none() && c.get(b"ab/y").is_some());
+        c.remove_tree(b"z");
+        c.remove_tree(b"ab");
+        assert!(c.get(b"z/b/c").is_none());
+        // Nothing left behind in the index.
+        assert!(c.shared.mem.lock().unwrap().children.is_empty(), "index emptied");
         drop(c);
         let _ = fs::remove_dir_all(dir);
     }

@@ -25,7 +25,8 @@ use crate::client::Rpc;
 use crate::proto::{self, ConflictPolicy, Guard, Kind, Patch, Request, Response, Version};
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use futures_util::FutureExt;
-use std::collections::{HashMap, HashSet, VecDeque};
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -131,11 +132,11 @@ impl Uploader {
         let mut pending = HashMap::new();
         let mut pending_names = HashMap::new();
         for (_, op) in &queued {
-            for p in op.paths() {
-                *pending.entry(p).or_insert(0) += 1;
+            for p in op.path_slices() {
+                count_in(&mut pending, p);
             }
             for p in names_changed(op) {
-                *pending_names.entry(p).or_insert(0) += 1;
+                count_in(&mut pending_names, p);
             }
         }
         let last = cache.last_op_id();
@@ -230,7 +231,7 @@ impl Uploader {
 
     /// Queue an upload, with the parts of the file that changed if known.
     pub fn enqueue_upload(&self, op: Op, patch: Option<Patch>) -> u64 {
-        let id = self.push(&op, patch.as_ref());
+        let id = self.push(op, patch.as_ref());
         self.wake.notify_one();
         id
     }
@@ -242,26 +243,26 @@ impl Uploader {
             // Hold the waiter lock across queueing so the result can't
             // arrive before the waiter is registered.
             let mut waiters = self.waiters.lock().unwrap();
-            let id = self.push(&op, None);
+            let id = self.push(op, None);
             waiters.insert(id, tx);
         }
         self.wake.notify_one();
         rx.await.unwrap_or(Err(libc::EIO))
     }
 
-    fn push(&self, op: &Op, patch: Option<&Patch>) -> u64 {
+    fn push(&self, op: Op, patch: Option<&Patch>) -> u64 {
         // Hold the pending lock across queueing: the uploader may pick the
         // change up as soon as its row exists, and its `finish` (which takes
         // this lock first) must see the counts and last id already updated.
         let mut pending = self.pending.lock().unwrap();
-        let id = self.cache.push_op(op, patch);
+        let id = self.cache.push_op(&op, patch);
         self.last_enqueued.fetch_max(id, Ordering::SeqCst);
-        for p in op.paths() {
-            *pending.entry(p).or_insert(0) += 1;
+        for p in op.path_slices() {
+            count_in(&mut pending, p);
         }
         let mut names = self.pending_names.lock().unwrap();
-        for p in names_changed(op) {
-            *names.entry(p).or_insert(0) += 1;
+        for p in names_changed(&op) {
+            count_in(&mut names, p);
         }
         drop(names);
         // Still holding `pending`, so changes arrive here in queue order.
@@ -269,7 +270,7 @@ impl Uploader {
         // (The dispatcher may have read it from the cache already.)
         if unloaded.complete && id > unloaded.loaded {
             if unloaded.ops.len() < UNLOADED_MAX {
-                unloaded.ops.push_back((id, op.clone()));
+                unloaded.ops.push_back((id, op));
             } else {
                 // Too many waiting: leave them to be read from the cache.
                 unloaded.ops.clear();
@@ -810,22 +811,12 @@ impl Uploader {
         for (_, op, ..) in &batch {
         {
                 let mut pending = self.pending.lock().unwrap();
-                for p in op.paths() {
-                    if let Some(n) = pending.get_mut(&p) {
-                        *n -= 1;
-                        if *n == 0 {
-                            pending.remove(&p);
-                        }
-                    }
+                for p in op.path_slices() {
+                    count_out(&mut pending, p);
                 }
                 let mut names = self.pending_names.lock().unwrap();
-                for p in names_changed(&op) {
-                    if let Some(n) = names.get_mut(&p) {
-                        *n -= 1;
-                        if *n == 0 {
-                            names.remove(&p);
-                        }
-                    }
+                for p in names_changed(op) {
+                    count_out(&mut names, p);
                 }
             }
     
@@ -957,15 +948,15 @@ impl Uploader {
                 // Requests are never outstanding that long.
                 applied.retain(|_, t| recent(t));
             }
-            for p in op.paths() {
-                applied.insert(p, now);
+            for p in op.path_slices() {
+                stamp(&mut applied, p, now);
             }
             let mut names = self.names_applied_at.lock().unwrap();
             if names.len() > 100_000 {
                 names.retain(|_, t| recent(t));
             }
-            for p in names_changed(&op) {
-                names.insert(p, now);
+            for p in names_changed(op) {
+                stamp(&mut names, p, now);
             }
         }
     }
@@ -1172,20 +1163,49 @@ impl Uploader {
 }
 
 /// The paths whose existence a change alters (creates, deletes, renames).
-fn names_changed(op: &Op) -> Vec<Vec<u8>> {
+fn names_changed(op: &Op) -> Vec<&[u8]> {
     match op {
         Op::Request { request, .. } => match request {
-            Request::Rename { from, to, .. } => vec![from.clone(), to.clone()],
-            Request::Link { to, .. } => vec![to.clone()],
+            Request::Rename { from, to, .. } => vec![from, to],
+            Request::Link { to, .. } => vec![to],
             Request::Mkdir { path, .. }
             | Request::Mknod { path, .. }
             | Request::Unlink { path, .. }
             | Request::Rmdir { path }
             | Request::Symlink { path, .. }
-            | Request::CreateFile { path, .. } => vec![path.clone()],
+            | Request::CreateFile { path, .. } => vec![path],
             _ => vec![],
         },
         Op::Store { .. } => vec![],
+    }
+}
+
+/// Count `path` once more (copying it only if it's new).
+fn count_in(counts: &mut HashMap<Vec<u8>, usize>, path: &[u8]) {
+    match counts.get_mut(path) {
+        Some(n) => *n += 1,
+        None => {
+            counts.insert(path.to_vec(), 1);
+        }
+    }
+}
+
+/// Count `path` once less, forgetting it at zero.
+fn count_out(counts: &mut HashMap<Vec<u8>, usize>, path: &[u8]) {
+    if let Some(n) = counts.get_mut(path) {
+        *n -= 1;
+        if *n == 0 {
+            counts.remove(path);
+        }
+    }
+}
+
+fn stamp(times: &mut HashMap<Vec<u8>, std::time::Instant>, path: &[u8], now: std::time::Instant) {
+    match times.get_mut(path) {
+        Some(t) => *t = now,
+        None => {
+            times.insert(path.to_vec(), now);
+        }
     }
 }
 

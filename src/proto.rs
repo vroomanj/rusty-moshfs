@@ -337,6 +337,12 @@ const COMPRESS_FROM: usize = 512;
 /// zstd's fastest regular level: text and source code shrink 2.5-3.5x at
 /// several hundred MB/s; higher levels gain a few percent for much more time.
 const ZSTD_LEVEL: i32 = 1;
+/// Longer messages (file data) are first tried on a sample from their
+/// middle: if that doesn't shrink, the rest won't either (photos, video,
+/// archives), and isn't tried. Compressing the sample costs about 1/16 of
+/// trying a 256 KiB piece, 1/256 of a 4 MiB one.
+const SAMPLE_FROM: usize = 64 << 10;
+const SAMPLE: usize = 16 << 10;
 
 thread_local! {
     // Kept per thread: setting one up costs more than compressing a small
@@ -357,7 +363,15 @@ pub fn to_wire<T: Serialize>(value: &T) -> anyhow::Result<Vec<u8>> {
             if c.is_none() {
                 *c = zstd::bulk::Compressor::new(ZSTD_LEVEL).ok();
             }
-            c.as_mut()?.compress(raw).ok()
+            let c = c.as_mut()?;
+            if raw.len() >= SAMPLE_FROM {
+                let start = raw.len() / 2 - SAMPLE / 2;
+                let sample = c.compress(&raw[start..start + SAMPLE]).ok()?;
+                if sample.len() + SAMPLE / 16 >= SAMPLE {
+                    return None; // doesn't compress
+                }
+            }
+            c.compress(raw).ok()
         });
         if let Some(packed) = packed.filter(|p| p.len() + raw.len() / 32 < raw.len()) {
             let mut compressed = Vec::with_capacity(1 + packed.len());
@@ -453,6 +467,12 @@ mod tests {
         let wire = to_wire(&random).unwrap();
         assert_eq!(wire[0], WIRE_PLAIN, "incompressible data goes as is");
         assert!(matches!(from_wire(&wire).unwrap(), Response::Data(d) if d == noise));
+
+        // Long messages: decided on a sample, same outcome.
+        let long_text = Response::Data(b"all work and no play makes jack a dull boy. ".repeat(10_000));
+        assert_eq!(to_wire(&long_text).unwrap()[0], WIRE_ZSTD);
+        let long_noise = Response::Data((0..1_000_000).map(|_| rand::random::<u8>()).collect());
+        assert_eq!(to_wire(&long_noise).unwrap()[0], WIRE_PLAIN);
 
         let small = Response::Ok;
         assert_eq!(to_wire(&small).unwrap()[0], WIRE_PLAIN);
