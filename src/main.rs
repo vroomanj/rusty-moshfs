@@ -21,9 +21,12 @@ mod cached;
 mod client;
 mod fs;
 mod proto;
+#[macro_use]
 mod server;
 mod sync;
 mod tls;
+mod trust;
+mod watch;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;

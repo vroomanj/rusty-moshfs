@@ -73,10 +73,12 @@ then don't wait for the network:
   while partly cached, the old pieces are dropped. The first write to a
   partly fetched file fetches the rest first (a conflict may need all of
   your version, and by then the server's original may be gone); `>` and
-  other truncations to zero don't. While connected,
-  cached attributes are trusted for 3 s (`--attr-timeout`), then rechecked;
-  a whole directory is rechecked in one round trip. If the server doesn't
-  answer within 1.5 s, the cached answer is used.
+  other truncations to zero don't. While connected, the
+  server tells the client what changes (see **Change notices** below), so
+  what it has said stays trusted until then; where it can't, cached
+  attributes are trusted for 3 s (`--attr-timeout`), then rechecked, a
+  whole directory in one round trip. If the server doesn't answer within
+  1.5 s, the cached answer is used.
 - **Writes** go to the cached copy and return at once. On close (or fsync,
   or every 30 s for a file kept open) the change joins an on-disk
   **upload queue**. Only the parts of the file that changed are sent: the
@@ -124,6 +126,55 @@ then don't wait for the network:
   (default 1G), least recently used first; changes not yet uploaded are
   never evicted.
 
+### Change notices
+
+The server watches (with inotify) each directory the client lists or
+creates, and sends the client what changes there: on a stream of its own,
+in numbered batches gathered over a few milliseconds. So instead of
+rechecking everything every few seconds, the client trusts what it has
+until it hears otherwise. Walking or searching a tree you've seen before
+costs no round trips at all, after any pause:
+
+| 18 ms round trip (WAN) | without notices | with notices |
+|---|---|---|
+| `find -ls` of 2,200 entries again, after 4 s | 4.4 s | 0.03 s |
+| `grep -r` over 2,000 files again, after 4 s | 4.4 s | 0.05 s |
+| `cp -a` 776 files in, sync, then `find -ls` after 4 s | 15.8 s | 0.05 s |
+| ...and `grep -r` | 15.4 s | 0.07 s |
+| content or permissions changed on the server show in the mount | 2.7-3.1 s (up to 6 s) | 0.03-0.09 s |
+
+On a LAN (3.7 ms) the first two went from 1.06 s and 1.27 s to 0.02-0.04 s.
+
+- What a notice covers: the entries of a watched directory (names,
+  attributes, content), and the directory's own attributes. A change after
+  a reply was read, whose notice arrives first, is caught: every reply says
+  which batch the server had reached when it began, so it's never trusted
+  past a later notice about the same thing.
+- Your own changes aren't sent back. The server holds back what happens to
+  paths while it changes them for you, then compares: what's there is just
+  what your change left (the same version, or deleted by you) and isn't
+  news. For a directory changed only by you, only its new times are sent.
+  Directories you create are watched from the start, so a tree you copy in
+  is trusted as it goes up.
+- A new name or a deletion on the server reaches the cache at once, but
+  the kernel keeps its own record of names for `--attr-timeout` (3 s), so
+  `ls` can show it up to that much later. Changes to content and attributes
+  show at once.
+- When notices can't be relied on, the client falls back to rechecking:
+  after losing the connection (until it lists again), when the server
+  reports lost notices (inotify's queue overflowed), and for directories on
+  network filesystems on the server (NFS, SMB, Ceph, FUSE...), which may be
+  changed from other machines, out of inotify's sight. inotify also misses
+  writes through shared memory maps, and changes made through another name
+  of a hard-linked file in an unwatched directory, so everything trusted is
+  rechecked every 10 minutes anyway.
+- Each watched directory takes one inotify watch on the server. The limit
+  is per user (`fs.inotify.max_user_watches`): often 8,192 on older
+  systems, much more on newer ones. Past it, further directories are just
+  rechecked as without notices (the server logs it once). To raise it:
+  `sudo sysctl -w fs.inotify.max_user_watches=524288` (and a file in
+  `/etc/sysctl.d/` to keep it).
+
 ### Conflicts
 
 Each upload names the server version its content started from, and the
@@ -164,14 +215,14 @@ the server is local, so this measures round trips and CPU, not bandwidth):
 
 | | `--no-cache`, 50 ms | cache, 50 ms | cache, 0 ms |
 |---|---|---|---|
-| create 200 files | 41.4 s | 0.19 s | 0.15 s |
-| `ls -l` of 200 files | 11.5 s | 0.08 s | 0.04 s |
-| read 200 small files, first time | 33.6 s | 0.5 s | 0.06 s |
-| read them again | 33.9 s | 0.03 s | 0.03 s |
-| read a 50 MB file | 5.4 s | 0.6 s | 0.12 s |
-| write a 50 MB file, then sync | | 0.6 s | 0.26 s |
-| `cp -a` of 3,700 files, then sync | | 8.4 s | 0.9 s |
-| append to 200 files, then sync | 34.0 s | 0.4 s | 0.19 s |
+| create 200 files | 41.4 s | 0.12 s | 0.02 s |
+| `ls -l` of 200 files | 0.11 s | 0.06 s | under 0.01 s |
+| read 200 small files, first time | 33.4 s | 0.47 s | 0.01 s |
+| read them again | 33.9 s | 0.01 s | 0.01 s |
+| read a 50 MB file | 5.5 s | 0.31 s | 0.07 s |
+| write a 50 MB file, then sync | | 0.44 s | 0.23 s |
+| `cp -a` of 3,700 files, then sync | | 8.4 s | 0.72 s |
+| append to 200 files, then sync | 34.0 s | 0.17 s | 0.02 s |
 
 How it gets there:
 
@@ -328,6 +379,9 @@ client; default one day).
 
 - Offline, changes in a directory the cache has never listed wait for the
   connection (the cache can't tell whether a name is taken there).
+- New and deleted names on the server can take up to `--attr-timeout` to
+  show in `ls`, though the cache knows at once (see **Change notices**):
+  telling the kernel to forget them needs fuser's notification channel.
 - A file made through the mount shows an inode number of the client's own
   until the next remount, then the server's.
 - Writing to a large file you haven't read downloads it first (see above).

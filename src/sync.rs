@@ -21,7 +21,7 @@
 //! once the queue is empty.
 
 use crate::cache::{now_ms, Cache, Node, Op, Tx, LOCAL_INO};
-use crate::client::Rpc;
+use crate::client::{Rpc, Seen};
 use crate::proto::{self, ConflictPolicy, Guard, Kind, Patch, Request, Response, Version};
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use futures_util::FutureExt;
@@ -59,15 +59,21 @@ struct Done {
     moved_to: Option<Vec<u8>>,
     /// A directory created here was merged with one created on the server.
     merged: bool,
+    /// How the server answered (see `Seen`), when it did directly.
+    seen: Option<Seen>,
 }
 
 impl From<OpResult> for Done {
     fn from(result: OpResult) -> Self {
-        Done { result, moved_to: None, merged: false }
+        Done { result, moved_to: None, merged: false, seen: None }
     }
 }
 
+/// Called when one of our changes is done on the server, with its reply.
+pub type OnDone = Box<dyn Fn(&Op, &Response, Seen) + Send + Sync>;
+
 pub struct Uploader {
+    on_done: std::sync::OnceLock<OnDone>,
     cache: Arc<Cache>,
     rpc: Arc<Rpc>,
     policy: ConflictPolicy,
@@ -120,6 +126,9 @@ pub struct Uploader {
     applied_at: Mutex<HashMap<Vec<u8>, std::time::Instant>>,
     /// The same for changes to names, which also affect everything below.
     names_applied_at: Mutex<HashMap<Vec<u8>, std::time::Instant>>,
+    /// The same per file (identity, as in `pending_files`): a change made
+    /// through one of its names makes answers about the others out of date.
+    files_applied_at: Mutex<HashMap<u64, std::time::Instant>>,
 }
 
 #[derive(Default)]
@@ -179,6 +188,7 @@ impl Uploader {
             say!("moshfs: resuming {} queued change(s) from the last mount", queued.len());
         }
         let uploader = Arc::new(Uploader {
+            on_done: std::sync::OnceLock::new(),
             cache,
             rpc,
             policy,
@@ -204,9 +214,15 @@ impl Uploader {
             resync: Mutex::new(HashSet::new()),
             applied_at: Mutex::new(HashMap::new()),
             names_applied_at: Mutex::new(HashMap::new()),
+            files_applied_at: Mutex::new(HashMap::new()),
         });
         tokio::spawn(uploader.clone().run(finished_upto));
         uploader
+    }
+
+    /// Have `f` called as each change is done (see `OnDone`).
+    pub fn on_done(&self, f: OnDone) {
+        let _ = self.on_done.set(f);
     }
 
     /// Queue a change; returns its id.
@@ -345,6 +361,25 @@ impl Uploader {
         if let Some(v) = version {
             self.note_version(nid, v);
         }
+    }
+
+    /// Whether one of our changes to the file with identity `file` (through
+    /// any of its names) is queued, or was applied on the server after
+    /// `since`: then a server answer about it sent at `since` may be out of
+    /// date (its link count, say).
+    pub fn file_changed_since(&self, file: u64, since: std::time::Instant) -> bool {
+        if file == 0 {
+            return false;
+        }
+        let file = {
+            let pf = self.pending_files.lock().unwrap();
+            let file = pf.resolve(file);
+            if pf.counts.contains_key(&file) {
+                return true;
+            }
+            file
+        };
+        self.files_applied_at.lock().unwrap().get(&file).is_some_and(|&t| t > since)
     }
 
     /// Whether one of our changes to `path` (or a directory above it) was
@@ -643,10 +678,17 @@ impl Uploader {
 
     async fn execute(&self, id: u64, op: &Op) -> Done {
         let request = match op {
-            Op::Store { path, object, node } => return self.store(id, path, *object, *node).await.into(),
+            Op::Store { path, object, node } => {
+                let mut seen = None;
+                let result = self.store(id, path, *object, *node, &mut seen).await;
+                return Done { seen, ..result.into() };
+            }
             Op::Request { request, .. } => request,
         };
-        let mut result = self.rpc.call_ordered(request.clone(), Some(self.take_order())).await;
+        let (mut result, seen) = match self.rpc.call_ordered_seen(request.clone(), Some(self.take_order())).await {
+            Ok((response, seen)) => (Ok(response), Some(seen)),
+            Err(e) => (Err(e), None),
+        };
         if id <= self.replay_upto {
             result = self.forgive_replay(request, result).await;
         }
@@ -655,7 +697,7 @@ impl Uploader {
             (Request::Mkdir { path, .. }, Err(libc::EEXIST)) => {
                 match self.rpc.call(Request::Stat { path: path.clone() }).await {
                     Ok(Response::Attr(a)) if a.kind == Kind::Dir => {
-                        Done { result: Ok(Response::Attr(a)), moved_to: None, merged: true }
+                        Done { result: Ok(Response::Attr(a)), moved_to: None, merged: true, seen: None }
                     }
                     _ => self.place_elsewhere(request, path).await,
                 }
@@ -671,7 +713,7 @@ impl Uploader {
             (Request::Rename { to, to_guard, .. }, Err(libc::EEXIST | libc::ESTALE)) if *to_guard != Guard::Any => {
                 self.place_elsewhere(request, to).await
             }
-            (_, result) => result.into(),
+            (_, result) => Done { seen, ..result.into() },
         }
     }
 
@@ -702,7 +744,7 @@ impl Uploader {
             // Not ordered: everything that depends on this waits for it anyway.
             match self.rpc.call(r).await {
                 Err(libc::EEXIST) => continue,
-                Ok(response) => return Done { result: Ok(response), moved_to: Some(alt), merged: false },
+                Ok(response) => return Done { result: Ok(response), moved_to: Some(alt), merged: false, seen: None },
                 // It didn't land anywhere: no redirect to a name that doesn't exist.
                 Err(e) => return Err(e).into(),
             }
@@ -710,7 +752,7 @@ impl Uploader {
         Err(libc::EEXIST).into()
     }
 
-    async fn store(&self, id: u64, path: &[u8], object: u64, node: u64) -> OpResult {
+    async fn store(&self, id: u64, path: &[u8], object: u64, node: u64, seen: &mut Option<Seen>) -> OpResult {
         let cached = if node != 0 { self.cache.get_by_nid(node).map(|(_, n)| n) } else { self.cache.get(path) };
         let base = if node != 0 { self.version_of(node) } else { cached.as_ref().and_then(|n| n.version) };
         let mode = cached.as_ref().map_or(0o644, |n| u32::from(n.attr.perm));
@@ -752,11 +794,15 @@ impl Uploader {
             let data_len = patch.data_len();
             let (inline, staged) = self.stage(id, &file, &patch.ranges, data_len).await?;
             let request = commit(staged, inline, data_len, Some(patch));
-            match self.rpc.call_ordered(request, Some(self.take_order())).await {
+            match self.rpc.call_ordered_seen(request, Some(self.take_order())).await {
                 // Its place in the order is used; everything that depends
                 // on this upload still waits for it.
                 Err(libc::ESTALE) => ordered = false,
-                result => return result,
+                Ok((response, s)) => {
+                    *seen = Some(s);
+                    return Ok(response);
+                }
+                Err(e) => return Err(e),
             }
         }
 
@@ -764,7 +810,9 @@ impl Uploader {
         let staging_id = if ordered { id } else { id | 1 << 62 };
         let (inline, staged) = self.stage(staging_id, &file, &[(0, len)], len).await?;
         let order = ordered.then(|| self.take_order());
-        self.rpc.call_ordered(commit(staged, inline, len, None), order).await
+        let (response, s) = self.rpc.call_ordered_seen(commit(staged, inline, len, None), order).await?;
+        *seen = Some(s);
+        Ok(response)
     }
 
     /// Get the bytes of `ranges` of `file` (`total` in all) to the server:
@@ -942,6 +990,15 @@ impl Uploader {
             }
     
         }
+        if let Some(f) = self.on_done.get() {
+            for (_, op, prepared, done) in &batch {
+                // Only as made: not under another name, nor merged.
+                let as_made = done.moved_to.is_none() && !done.merged && op.paths() == prepared.paths();
+                if let (Ok(response), Some(seen), true) = (&done.result, done.seen, as_made) {
+                    f(op, response, seen);
+                }
+            }
+        }
         // Read the last id before looking at the queue: a change queued in
         // between then has a higher id and must not count as finished.
         let last = self.last_enqueued.load(Ordering::SeqCst);
@@ -1084,6 +1141,20 @@ impl Uploader {
             }
             for p in names_changed(op) {
                 stamp(&mut names, p, now);
+            }
+            drop(names);
+            let files: Vec<u64> = {
+                let pf = self.pending_files.lock().unwrap();
+                pf.by_op.get(&id).map(|fs| fs.iter().map(|&f| pf.resolve(f)).collect()).unwrap_or_default()
+            };
+            if !files.is_empty() {
+                let mut by_file = self.files_applied_at.lock().unwrap();
+                if by_file.len() > 100_000 {
+                    by_file.retain(|_, t| recent(t));
+                }
+                for f in files {
+                    by_file.insert(f, now);
+                }
             }
         }
     }

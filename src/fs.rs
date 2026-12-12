@@ -1298,8 +1298,8 @@ impl Filesystem for MoshFs {
                     }
                     Err(errno) => return reply.error(errno),
                 },
-                None => match rpc.call(P::ReadDir { path: bytes(&path) }).await {
-                    Ok(Response::Entries(entries)) => entries.into_iter().map(|e| (e.name, e.kind, None, e.attr)).collect(),
+                None => match rpc.call(P::ReadDir { path: bytes(&path), watch: false }).await {
+                    Ok(Response::Entries { entries, .. }) => entries.into_iter().map(|e| (e.name, e.kind, None, e.attr)).collect(),
                     Ok(_) => return reply.error(EIO),
                     Err(errno) => return reply.error(errno),
                 },

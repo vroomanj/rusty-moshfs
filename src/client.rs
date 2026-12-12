@@ -10,7 +10,7 @@ use crate::cache::Cache;
 use crate::cached::Cached;
 use crate::fs::{IdMap, MoshFs};
 use crate::sync::Uploader;
-use crate::proto::{self, Call, Hello, HelloOk, Request, Response};
+use crate::proto::{self, Call, Hello, HelloOk, Notices, Reply, Request, Response};
 use crate::{tls, MountArgs, OnConflict};
 use sha2::{Digest, Sha256};
 use anyhow::{anyhow, bail, Context, Result};
@@ -18,7 +18,8 @@ use std::io::{BufRead, BufReader};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::collections::BTreeSet;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{watch, Notify};
 use tokio::time::{sleep, timeout, timeout_at, Instant};
@@ -334,6 +335,8 @@ pub struct RemoteIds {
 #[derive(Clone, Default)]
 struct Link {
     conn: Option<quinn::Connection>,
+    /// Which connection this is: counts up from 1.
+    id: u64,
     /// The server no longer knows this session (it exited, or was replaced):
     /// reconnecting is pointless until the user mounts again.
     gone: bool,
@@ -360,6 +363,10 @@ pub struct Rpc {
     /// The server's canonical path of the export.
     pub remote_root: Vec<u8>,
     seqs: Seqs,
+    /// Where change notices go (see `on_notices`).
+    notice_sink: Mutex<Option<NoticeSink>>,
+    connections: AtomicU64,
+    runtime: tokio::runtime::Handle,
     /// Testing aid (MOSHFS_TEST_LATENCY_MS): delay every request by this
     /// much, to see how moshfs behaves on a slow link.
     test_latency: Option<Duration>,
@@ -441,16 +448,21 @@ impl Rpc {
             endpoint,
             addr,
             token: info.token.clone(),
-            link: watch::channel(Link { conn: Some(conn), gone: false }).0,
+            link: watch::channel(Link { conn: Some(conn), id: 1, gone: false }).0,
             reconnect: Notify::new(),
             timeout,
             remote_ids: RemoteIds { uid: ok.uid, gid: ok.gid },
             remote_root: ok.root,
             seqs: Seqs::new(),
+            notice_sink: Mutex::new(None),
+            connections: AtomicU64::new(1),
+            runtime: tokio::runtime::Handle::current(),
             test_latency: std::env::var("MOSHFS_TEST_LATENCY_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .map(Duration::from_millis),
+                .map(Duration::from_millis)
+                // 0 means none: even a zero sleep waits for the next timer tick (1 ms).
+                .filter(|d| !d.is_zero()),
         });
         tokio::spawn(rpc.clone().reconnect_task());
         Ok(rpc)
@@ -464,9 +476,34 @@ impl Rpc {
         self.call_ordered(request, None).await
     }
 
+    /// Like `call`, also saying which connection answered and how many
+    /// notice batches the server had sent when it began (see `proto`).
+    pub async fn call_seen(&self, request: Request) -> Result<(Response, Seen), i32> {
+        self.call_full(request, None).await
+    }
+
+    /// Have change notices from the server passed to `sink`, from every
+    /// connection from now on.
+    pub fn on_notices(&self, sink: NoticeSink) {
+        *self.notice_sink.lock().unwrap() = Some(sink.clone());
+        let link = self.link.borrow().clone();
+        if let Some(conn) = link.conn {
+            self.runtime.spawn(read_notices(conn, link.id, sink));
+        }
+    }
+
     /// Like `call`, for a request from the upload queue: the server runs it
     /// only after every request with a lower `order`.
     pub async fn call_ordered(&self, request: Request, order: Option<u64>) -> Result<Response, i32> {
+        self.call_full(request, order).await.map(|(response, _)| response)
+    }
+
+    /// `call_ordered` and `call_seen` in one.
+    pub async fn call_ordered_seen(&self, request: Request, order: Option<u64>) -> Result<(Response, Seen), i32> {
+        self.call_full(request, order).await
+    }
+
+    async fn call_full(&self, request: Request, order: Option<u64>) -> Result<(Response, Seen), i32> {
         let seq = request.is_mutation().then(|| self.seqs.begin());
         let _outstanding = seq.map(|seq| Outstanding(&self.seqs, seq));
         let mut call = Call { seq, order, ack_below: 0, request };
@@ -475,13 +512,19 @@ impl Rpc {
         // server's order that every later change waits behind forever.
         let deadline = if order.is_some() { None } else { self.timeout.map(|t| Instant::now() + t) };
         loop {
-            let conn = self.connection(deadline, order.is_some()).await?;
+            let (conn, id) = self.connection(deadline, order.is_some()).await?;
             call.ack_below = self.seqs.ack_below();
             let bytes = proto::to_wire(&call).expect("request exceeds MAX_MESSAGE");
             if std::env::var_os("MOSHFS_TEST_TRACE").is_some() {
                 let name = format!("{:?}", call.request);
                 let name: String = name.chars().take_while(|c| c.is_alphanumeric()).collect();
-                say!("moshfs: [trace] {:.3} {name} order={:?}", crate::cache::now_ms() as f64 / 1000.0, call.order);
+                let path = match &call.request {
+                    Request::Stat { path } | Request::ReadDir { path, .. } | Request::ReadPath { path, .. } => {
+                        String::from_utf8_lossy(path).into_owned()
+                    }
+                    _ => String::new(),
+                };
+                say!("moshfs: [trace] {:.3} {name} order={:?} {path}", crate::cache::now_ms() as f64 / 1000.0, call.order);
             }
             if let Some(latency) = self.test_latency {
                 sleep(latency).await;
@@ -492,8 +535,8 @@ impl Rpc {
                 None => attempt.await,
             };
             match result {
-                Ok(Response::Err(errno)) => return Err(errno),
-                Ok(response) => return Ok(response),
+                Ok(Reply { response: Response::Err(errno), .. }) => return Err(errno),
+                Ok(Reply { response, seen, watched }) => return Ok((response, Seen { conn: id, seq: seen, watched })),
                 Err(CallError::Protocol(msg)) => {
                     say!("moshfs: protocol error: {msg}");
                     return Err(libc::EIO);
@@ -541,12 +584,12 @@ impl Rpc {
     /// task to make a new one if needed. If the session is gone, programs
     /// get ENOTCONN at once; queued changes (`ordered`) wait, since they are
     /// kept on disk for the next mount.
-    async fn connection(&self, deadline: Option<Instant>, ordered: bool) -> Result<quinn::Connection, i32> {
+    async fn connection(&self, deadline: Option<Instant>, ordered: bool) -> Result<(quinn::Connection, u64), i32> {
         let mut rx = self.link.subscribe();
         loop {
             let link = rx.borrow_and_update().clone();
             if let Some(conn) = link.conn.filter(|c| c.close_reason().is_none()) {
-                return Ok(conn);
+                return Ok((conn, link.id));
             }
             if link.gone && !ordered {
                 return Err(libc::ENOTCONN);
@@ -592,7 +635,14 @@ impl Rpc {
                             lost_at.elapsed().as_secs_f64(),
                             if attempts == 1 { "" } else { "s" }
                         );
-                        self.link.send_modify(|l| l.conn = Some(conn));
+                        let id = self.connections.fetch_add(1, Ordering::SeqCst) + 1;
+                        if let Some(sink) = self.notice_sink.lock().unwrap().clone() {
+                            tokio::spawn(read_notices(conn.clone(), id, sink));
+                        }
+                        self.link.send_modify(|l| {
+                            l.conn = Some(conn);
+                            l.id = id;
+                        });
                         break;
                     }
                     Ok(Err(DialError::Rejected)) => {
@@ -658,7 +708,57 @@ async fn dial(endpoint: &quinn::Endpoint, addr: SocketAddr, token: &[u8]) -> Res
     }
 }
 
-async fn call_once(conn: &quinn::Connection, bytes: &[u8]) -> Result<Response, CallError> {
+/// Which connection answered, and how many notice batches the server had
+/// made when it began on the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub conn: u64,
+    pub seq: u64,
+    /// A directory the request made is watched.
+    pub watched: bool,
+}
+
+/// What happens to a connection's change notices.
+#[derive(Debug)]
+pub enum NoticeEvent {
+    /// Notices on connection `conn` begin: changes after batch `seq`.
+    Started { conn: u64, seq: u64 },
+    Batch { conn: u64, notices: Notices },
+    /// No more from this connection; some may have been lost.
+    Lost { conn: u64 },
+}
+
+pub type NoticeSink = Arc<dyn Fn(NoticeEvent) + Send + Sync>;
+
+async fn read_notices(conn: quinn::Connection, id: u64, sink: NoticeSink) {
+    let _ = async {
+        let mut recv = conn.accept_uni().await.ok()?;
+        let mut started = false;
+        loop {
+            let mut len = [0u8; 4];
+            recv.read_exact(&mut len).await.ok()?;
+            let len = u32::from_le_bytes(len) as usize;
+            if len > proto::MAX_MESSAGE {
+                return None;
+            }
+            let mut body = vec![0u8; len];
+            recv.read_exact(&mut body).await.ok()?;
+            let notices: Notices = proto::from_wire(&body).ok()?;
+            if !started {
+                started = true;
+                sink(NoticeEvent::Started { conn: id, seq: notices.seq });
+            } else {
+                sink(NoticeEvent::Batch { conn: id, notices });
+            }
+        }
+        #[allow(unreachable_code)]
+        Some(())
+    }
+    .await;
+    sink(NoticeEvent::Lost { conn: id });
+}
+
+async fn call_once(conn: &quinn::Connection, bytes: &[u8]) -> Result<Reply, CallError> {
     let t = |_| CallError::Transport;
     let (mut send, mut recv) = conn.open_bi().await.map_err(t)?;
     send.write_all(bytes).await.map_err(|_| CallError::Transport)?;

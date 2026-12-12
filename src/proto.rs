@@ -14,16 +14,59 @@
 //!
 //! Paths are byte strings relative to the exported root, so non-UTF-8 names
 //! survive the round trip.
+//!
+//! Change notices: the server watches the directories the client lists and
+//! tells it what changed there, on one unidirectional stream per connection
+//! (length-prefixed `Notices` frames, the first one empty). Each batch has a
+//! number, and every reply says how many batches there were when its
+//! request began (`Reply::seen`): an answer read before a change it hasn't
+//! heard about yet is never trusted past that change's notice.
 
 use bincode::Options;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 7;
-pub const ALPN: &[u8] = b"moshfs/7";
+pub const PROTOCOL_VERSION: u32 = 8;
+pub const ALPN: &[u8] = b"moshfs/8";
 /// Upper bound on any encoded message.
 pub const MAX_MESSAGE: usize = 16 << 20;
 /// Upper bound on the data returned by one Read.
 pub const MAX_READ: u32 = 4 << 20;
+
+/// Every reply as sent.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Reply {
+    /// The number of the last notice batch the server had made when the
+    /// request began: changes after that come with higher numbers.
+    pub seen: u64,
+    /// A directory this request made is watched (see `Response::Entries`).
+    pub watched: bool,
+    pub response: Response,
+}
+
+/// One batch of change notices.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Notices {
+    /// Counts up from 1 (0: the empty batch that starts the stream).
+    pub seq: u64,
+    pub changes: Vec<Change>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Change {
+    /// Names in this directory were added, removed or replaced (so its own
+    /// attributes changed too).
+    Entries(Vec<u8>),
+    /// The attributes or content of what's at this path changed.
+    Attr(Vec<u8>),
+    /// A directory's entries changed only as this client changed them, so
+    /// its listing is still right; these are its attributes now.
+    Attrs(Vec<u8>, Attr),
+    /// What was at this path was removed, replaced or moved away, along
+    /// with anything below it.
+    Gone(Vec<u8>),
+    /// Notices were lost: nothing learned before this batch can be trusted.
+    All,
+}
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Hello {
@@ -123,7 +166,9 @@ pub enum Request {
     // Reads: safe to repeat, never sequenced.
     Stat { path: Vec<u8> },
     FStat { fh: u64 },
-    ReadDir { path: Vec<u8> },
+    /// With `watch`, the server also watches the directory for changes
+    /// (when it can: see `Response::Entries`).
+    ReadDir { path: Vec<u8>, watch: bool },
     ReadLink { path: Vec<u8> },
     Read { fh: u64, offset: u64, size: u32 },
     /// Read without a file handle; the reply includes the file's version,
@@ -223,7 +268,11 @@ impl Request {
 pub enum Response {
     Ok,
     Attr(Attr),
-    Entries(Vec<DirEntry>),
+    /// `watched`: the server watches this directory, so changes to its
+    /// entries (names, attributes or content, but not of what is inside
+    /// subdirectories) will be noticed.
+    /// `dir`: the directory's own attributes, read after it was watched.
+    Entries { entries: Vec<DirEntry>, watched: bool, dir: Option<Attr> },
     Link(Vec<u8>),
     Opened { fh: u64 },
     Created { fh: u64, attr: Attr },
@@ -250,7 +299,7 @@ pub enum Response {
     Err(i32),
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     File,
     Dir,
@@ -261,7 +310,7 @@ pub enum Kind {
     Socket,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Attr {
     /// The inode number on the server (part of the version).
     pub ino: u64,

@@ -1,7 +1,9 @@
 //! File operations in cache mode (the default).
 //!
 //! Attributes, directory listings and file contents are answered from the
-//! cache while fresh (`attr_ttl`), or whenever the server can't be reached;
+//! cache while fresh: within `attr_ttl` of asking the server, or for as long
+//! as the server's change notices say they are current (see `trust`), or
+//! whenever the server can't be reached;
 //! otherwise the server is asked, and if it doesn't answer within
 //! REVALIDATE_TIMEOUT the cached answer is used after all. Things that are
 //! not cached at all wait for the server (or fail after --timeout).
@@ -20,9 +22,10 @@
 //! offline). Otherwise they wait for the server, as without the cache.
 
 use crate::cache::{now_ms, Blocks, Cache, Node, Op, BLOCK};
-use crate::client::Rpc;
+use crate::client::{NoticeEvent, Rpc, Seen};
 use crate::proto::{Attr, Guard, Kind, Patch, Request, Response, SetTime, Version};
 use crate::sync::Uploader;
+use crate::trust::Trust;
 use futures_util::stream::{self, StreamExt};
 use foldhash::{HashMap, HashMapExt};
 use std::fs::File;
@@ -181,7 +184,13 @@ pub struct Cached {
     stale_listings: Mutex<foldhash::HashSet<Vec<u8>>>,
     /// Until when the server counts as not answering.
     unresponsive_until: Mutex<Option<Instant>>,
+    /// What the server's change notices vouch for.
+    trust: Trust,
 }
+
+/// A fetch time long past, for an entry to check with the server again.
+/// (0 means something else: the last upload failed.)
+const STALE: i64 = 1;
 
 /// How `open` was satisfied.
 pub enum Opened {
@@ -212,7 +221,90 @@ impl Cached {
             misses: Mutex::new(HashMap::new()),
             stale_listings: Mutex::new(foldhash::HashSet::default()),
             unresponsive_until: Mutex::new(None),
+            trust: Trust::default(),
         })
+        .with_notices()
+    }
+
+    fn with_notices(self: Arc<Self>) -> Arc<Self> {
+        let me = Arc::downgrade(&self);
+        self.rpc.on_notices(Arc::new(move |event| {
+            if let Some(me) = me.upgrade() {
+                me.notice(event);
+            }
+        }));
+        let me = Arc::downgrade(&self);
+        self.up.on_done(Box::new(move |op, response, seen| {
+            if let Some(me) = me.upgrade() {
+                me.own_change_done(op, response, seen);
+            }
+        }));
+        self
+    }
+
+    /// One of our changes is done: what it made is as the server says,
+    /// and stays so until a notice says otherwise (it isn't told back to us).
+    fn own_change_done(&self, op: &Op, response: &Response, seen: Seen) {
+        match (op, response) {
+            (Op::Store { path, .. }, Response::Committed { conflict: None, .. }) => self.trust.stated(path, seen, false),
+            (Op::Request { request, .. }, Response::Attr(attr)) => {
+                let path = match request {
+                    Request::SetAttr { path, .. }
+                    | Request::Mkdir { path, .. }
+                    | Request::Mknod { path, .. }
+                    | Request::Symlink { path, .. }
+                    | Request::CreateFile { path, .. } => path,
+                    Request::Link { to, .. } | Request::Rename { to, .. } => to,
+                    _ => return,
+                };
+                if matches!(request, Request::Mkdir { .. }) && seen.watched {
+                    // New, and empty but for what we put in it since.
+                    self.trust.listed(path, seen, true, true, &[]);
+                } else {
+                    self.trust.stated(path, seen, attr.kind == Kind::Dir);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Something changed on the server: check it again before using it.
+    fn notice(&self, event: NoticeEvent) {
+        if std::env::var_os("MOSHFS_TEST_TRACE").is_some() {
+            if let NoticeEvent::Batch { notices, .. } = &event {
+                let kinds: Vec<&str> = notices.changes.iter().map(|c| match c {
+                    crate::proto::Change::Entries(_) => "E",
+                    crate::proto::Change::Attr(_) => "A",
+                    crate::proto::Change::Attrs(..) => "D",
+                    crate::proto::Change::Gone(_) => "G",
+                    crate::proto::Change::All => "*",
+                }).collect();
+                say!("moshfs: [trace] {:.3} notices #{} {}", now_ms() as f64 / 1000.0, notices.seq, kinds.concat());
+            }
+        }
+        let invalid = self.trust.notice(event);
+        // A directory changed only by us: its listing stays as it is.
+        for (path, attr) in invalid.attrs {
+            if self.up.is_pending(&path) {
+                continue;
+            }
+            self.cache.update(&path, |n| {
+                if !n.dirty {
+                    n.version = Some(attr.version());
+                    n.attr = attr;
+                    n.fetched_at = now_ms();
+                }
+            });
+        }
+        for path in &invalid.nodes {
+            self.cache.update(path, |n| n.fetched_at = n.fetched_at.min(STALE));
+        }
+        // (The cache first: `refresh` takes this lock inside the cache's.)
+        let listed: Vec<Vec<u8>> =
+            invalid.listings.into_iter().filter(|dir| self.cache.get(dir).is_some_and(|n| n.listing)).collect();
+        if !listed.is_empty() {
+            self.stale_listings.lock().unwrap().extend(listed);
+        }
     }
 
     /// Whether to skip asking the server when a cached answer exists.
@@ -222,14 +314,14 @@ impl Cached {
 
     /// Ask the server; with a cached fallback, give up after a short wait
     /// (returning TIMED_OUT) rather than hang on a dead link.
-    async fn ask(&self, request: Request, have_fallback: bool) -> Result<Response, i32> {
+    async fn ask(&self, request: Request, have_fallback: bool) -> Result<(Response, Seen), i32> {
         if !have_fallback {
-            return self.rpc.call(request).await;
+            return self.rpc.call_seen(request).await;
         }
         if self.offline() {
             return Err(TIMED_OUT);
         }
-        match tokio::time::timeout(REVALIDATE_TIMEOUT, self.rpc.call(request)).await {
+        match tokio::time::timeout(REVALIDATE_TIMEOUT, self.rpc.call_seen(request)).await {
             Ok(result) => {
                 *self.unresponsive_until.lock().unwrap() = None;
                 result
@@ -255,6 +347,9 @@ impl Cached {
         node.dirty
             || self.up.is_pending(path)
             || now_ms() - node.fetched_at < self.attr_ttl.as_millis() as i64
+            // (Unless marked to be checked again: by a notice, or by the
+            // client itself after a conflict or a failed upload.)
+            || (node.fetched_at > STALE && self.trust.attrs_current(path))
             || self.offline()
     }
 
@@ -271,6 +366,13 @@ impl Cached {
         if pending && self.cache.get(path).is_none() {
             return None;
         }
+        // The same file changed through another of its names (hard links).
+        let server_ino = attr.ino;
+        let file_changed = |node: &Node| {
+            node.attr.kind != Kind::Dir
+                && (self.up.file_changed_since(server_ino, sent)
+                    || (node.attr.ino != server_ino && self.up.file_changed_since(node.attr.ino, sent)))
+        };
         self.cache.write(|tx| {
             tx.modify(path, |current| match current {
                 // Keep the local state: changes on their way to the server,
@@ -279,7 +381,7 @@ impl Cached {
                 // last local close), or its next upload would claim to be
                 // based on a version it never saw, and be merged into it
                 // instead of being caught as a conflict.
-                Some(node) if node.dirty || pending || node.object.is_some_and(|o| tx.is_open(o)) => None,
+                Some(node) if node.dirty || pending || file_changed(&node) || node.object.is_some_and(|o| tx.is_open(o)) => None,
                 Some(mut node) => {
                     if !node.version.is_some_and(|v| v.same_content(&attr.version())) {
                         node.object = None; // the content changed: refetch on open
@@ -383,7 +485,12 @@ impl Cached {
             || parent_of(path).and_then(|p| self.cache.get(&p)).is_some_and(|n| n.listing);
         let sent = Instant::now();
         match self.ask(Request::Stat { path: path.to_vec() }, have_fallback).await {
-            Ok(Response::Attr(a)) => self.refresh(path, a, sent).ok_or(libc::ENOENT),
+            Ok((Response::Attr(a), seen)) => {
+                let is_dir = a.kind == Kind::Dir;
+                let node = self.refresh(path, a, sent).ok_or(libc::ENOENT)?;
+                self.trust.stated(path, seen, is_dir);
+                Ok(node)
+            }
             Ok(_) => Err(libc::EIO),
             Err(libc::ENOENT) => {
                 if cached.as_ref().is_some_and(|n| !n.dirty)
@@ -411,7 +518,7 @@ impl Cached {
     /// entries are not, and one listing refreshes all of them at once.
     async fn list_for(&self, path: &[u8], stale_child: Option<&[u8]>) -> Result<(), i32> {
         let up_to_date = |d: &Node| match stale_child {
-            None => d.listing && self.usable(path, d) && !self.listing_stale(path),
+            None => d.listing && !self.listing_stale(path) && (self.trust.listing_current(path) || self.usable(path, d)),
             Some(child) => self.cache.get(child).is_some_and(|c| self.usable(child, &c)),
         };
         let dir = self.cache.get(path);
@@ -431,14 +538,18 @@ impl Cached {
         }
         let have_fallback = dir.as_ref().is_some_and(|d| d.listing);
         let sent = Instant::now();
-        match self.ask(Request::ReadDir { path: path.to_vec() }, have_fallback).await {
-            Ok(Response::Entries(entries)) => {
+        match self.ask(Request::ReadDir { path: path.to_vec(), watch: true }, have_fallback).await {
+            Ok((Response::Entries { entries, watched, dir: dir_attr }, seen)) => {
                 let child = |name: &[u8]| join(path, name);
                 let mut present = std::collections::HashSet::new();
+                let mut vouched = Vec::with_capacity(entries.len());
                 for e in &entries {
                     present.insert(e.name.clone());
                     if let Some(a) = &e.attr {
-                        self.refresh(&child(&e.name), a.clone(), sent);
+                        let p = child(&e.name);
+                        if self.refresh(&p, a.clone(), sent).is_some() {
+                            vouched.push((p, a.kind == Kind::Dir));
+                        }
                     }
                 }
                 for (name, node) in self.cache.children(path) {
@@ -455,7 +566,11 @@ impl Cached {
                     d.listing = true;
                     d.fetched_at = now_ms();
                 });
+                // Its own attributes too (before the listing counts as
+                // fresh: a changed version marks it stale).
+                let own = dir_attr.is_some_and(|a| self.refresh(path, a, sent).is_some());
                 self.stale_listings.lock().unwrap().remove(path);
+                self.trust.listed(path, seen, watched, own, &vouched);
                 Ok(())
             }
             Ok(_) => Err(libc::EIO),
@@ -1582,7 +1697,7 @@ impl Cached {
     pub async fn statfs(&self) -> Result<Response, i32> {
         let have = self.last_statfs.lock().unwrap().is_some();
         match self.ask(Request::StatFs, have).await {
-            Ok(r @ Response::StatFs(_)) => {
+            Ok((r @ Response::StatFs(_), _)) => {
                 *self.last_statfs.lock().unwrap() = Some(r.clone());
                 Ok(r)
             }

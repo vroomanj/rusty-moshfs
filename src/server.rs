@@ -7,7 +7,7 @@
 //! still open and its unanswered requests still deduplicated.
 
 use crate::proto::{
-    self, Attr, Call, ConflictPolicy, DirEntry, Guard, Hello, HelloOk, Kind, Request, Response, SetTime, StatFs, Version,
+    self, Attr, Call, ConflictPolicy, DirEntry, Guard, Hello, HelloOk, Kind, Reply, Request, Response, SetTime, StatFs, Version,
 };
 use crate::{tls, ServerArgs};
 use anyhow::{bail, Context, Result};
@@ -179,7 +179,7 @@ struct State {
     /// changes (made through another name of the file, or still on their
     /// way back); a file still at our own last version wasn't changed by
     /// anyone else since, so expectations about it are met (see `ours`).
-    own_versions: Mutex<HashMap<u64, Version>>,
+    own: Arc<crate::watch::Own>,
     /// Ordered requests waiting for their turn; one thread runs them.
     ordered: Mutex<OrderedQueue>,
     ordered_ready: std::sync::Condvar,
@@ -187,6 +187,8 @@ struct State {
     staging: PathBuf,
     /// The client's host name, for conflict copy names.
     client_name: Mutex<String>,
+    /// Watches listed directories for changes (None if inotify is unavailable).
+    watcher: Option<Arc<crate::watch::Watcher>>,
 }
 
 /// The encoded reply to a sequenced request; `None` while it is running.
@@ -235,6 +237,8 @@ async fn serve(
     if let Ok(m) = fs::metadata(&root) {
         let _ = ROOT_DEV.set(m.dev());
     }
+    let own = Arc::new(crate::watch::Own::default());
+    let root_for_watch = root.clone();
     let state = Arc::new(State {
         root,
         token,
@@ -247,11 +251,18 @@ async fn serve(
         drop_reply_every,
         sequenced_replies: AtomicU64::new(0),
         ever_connected: std::sync::atomic::AtomicBool::new(false),
-        own_versions: Mutex::new(HashMap::new()),
+        own: own.clone(),
         ordered: Mutex::new(OrderedQueue { next: 1, waiting: std::collections::BTreeMap::new() }),
         ordered_ready: std::sync::Condvar::new(),
         staging: staging.clone(),
         client_name: Mutex::new("client".into()),
+        watcher: match crate::watch::Watcher::new(root_for_watch, own) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                log!("can't watch for changes ({e}): the client will check with us on each use");
+                None
+            }
+        },
     });
     {
         let state = state.clone();
@@ -325,6 +336,11 @@ async fn handle_connection(state: Arc<State>, incoming: quinn::Incoming) {
     }
 
     state.ever_connected.store(true, Ordering::SeqCst);
+    // Before taking any request: their replies' `seen` must count only
+    // batches this connection gets.
+    if let Some(w) = &state.watcher {
+        tokio::spawn(send_notices(conn.clone(), w.listen()));
+    }
     let n = state.active_connections.fetch_add(1, Ordering::SeqCst) + 1;
     log!("client connected from {remote} ({n} active)");
 
@@ -344,6 +360,16 @@ async fn handle_connection(state: Arc<State>, incoming: quinn::Incoming) {
         conn.remote_address(),
         state.files.lock().unwrap().len()
     );
+}
+
+/// Change notices for one connection, on a stream of their own.
+async fn send_notices(conn: quinn::Connection, mut frames: tokio::sync::mpsc::Receiver<Arc<Vec<u8>>>) {
+    let Ok(mut send) = conn.open_uni().await else { return };
+    while let Some(frame) = frames.recv().await {
+        if send.write_all(&frame).await.is_err() {
+            return;
+        }
+    }
 }
 
 async fn authenticate(state: &State, conn: &quinn::Connection) -> Result<()> {
@@ -382,19 +408,51 @@ fn run_ordered(state: &State) {
         }
         let (order, (request, tx)) = queue.waiting.pop_first().expect("checked above");
         drop(queue);
-        let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.handle(request)))
-            .unwrap_or(Response::Err(libc::EIO));
-        let _ = tx.send(Some(Arc::new(encode_reply(&response))));
+        let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.handle(request)))
+            .unwrap_or(plain(Response::Err(libc::EIO)));
+        let _ = tx.send(Some(Arc::new(encode_reply(reply))));
         queue = state.ordered.lock().unwrap();
         queue.next = queue.next.max(order + 1);
     }
 }
 
-fn encode_reply(response: &Response) -> Vec<u8> {
-    proto::to_wire(response).unwrap_or_else(|_| {
+fn encode_reply(reply: Reply) -> Vec<u8> {
+    proto::to_wire(&reply).unwrap_or_else(|_| {
         log!("reply too big to send; answering EFBIG");
-        proto::to_wire(&Response::Err(libc::EFBIG)).expect("a small reply")
+        proto::to_wire(&Reply { response: Response::Err(libc::EFBIG), ..reply }).expect("a small reply")
     })
+}
+
+/// A reply that doesn't come from looking at the filesystem.
+fn plain(response: Response) -> Reply {
+    Reply { seen: 0, watched: false, response }
+}
+
+thread_local! {
+    /// Set by a Mkdir whose new directory is watched (see `Reply::watched`).
+    static MADE_WATCHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn parent_of(path: &[u8]) -> &[u8] {
+    path.iter().rposition(|&b| b == b'/').map_or(&path[..0], |i| &path[..i])
+}
+
+/// The paths a request changes: what happens to them meanwhile is our own
+/// doing, not news for the client.
+fn touched_paths(request: &Request) -> Vec<Vec<u8>> {
+    match request {
+        Request::SetAttr { path, fh: None, .. }
+        | Request::Mkdir { path, .. }
+        | Request::Mknod { path, .. }
+        | Request::Unlink { path, .. }
+        | Request::Rmdir { path }
+        | Request::Symlink { path, .. }
+        | Request::CreateFile { path, .. }
+        | Request::Commit { path, .. } => vec![path.clone()],
+        Request::Rename { from, to, .. } => vec![from.clone(), to.clone()],
+        Request::Link { to, .. } => vec![to.clone()],
+        _ => Vec::new(),
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -419,7 +477,7 @@ async fn handle_stream(
     };
 
     if matches!(call.request, Request::Shutdown) {
-        let _ = send.write_all(&encode_reply(&Response::Ok)).await;
+        let _ = send.write_all(&encode_reply(plain(Response::Ok))).await;
         let _ = send.finish();
         let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
         state.shutdown.notify_one();
@@ -429,10 +487,10 @@ async fn handle_stream(
     let reply = match call.seq {
         None => {
             let worker = state.clone();
-            let response = tokio::task::spawn_blocking(move || worker.handle(call.request))
+            let reply = tokio::task::spawn_blocking(move || worker.handle(call.request))
                 .await
-                .unwrap_or(Response::Err(libc::EIO));
-            Arc::new(encode_reply(&response))
+                .unwrap_or_else(|_| plain(Response::Err(libc::EIO)));
+            Arc::new(encode_reply(reply))
         }
         Some(seq) => {
             let Some(mut slot) = state.exactly_once(seq, call.order, call.ack_below, call.request) else {
@@ -441,7 +499,7 @@ async fn handle_stream(
             };
             let reply = match slot.wait_for(Option::is_some).await {
                 Ok(reply) => reply.clone().expect("checked by wait_for"),
-                Err(_) => Arc::new(encode_reply(&Response::Err(libc::EIO))),
+                Err(_) => Arc::new(encode_reply(plain(Response::Err(libc::EIO)))),
             };
             if let Some(n) = state.drop_reply_every {
                 if state.sequenced_replies.fetch_add(1, Ordering::SeqCst) % n == n - 1 {
@@ -491,15 +549,17 @@ impl State {
         }
         let worker = self.clone();
         tokio::spawn(async move {
-            let response = tokio::task::spawn_blocking(move || worker.handle(request))
+            let reply = tokio::task::spawn_blocking(move || worker.handle(request))
                 .await
-                .unwrap_or(Response::Err(libc::EIO));
-            let _ = tx.send(Some(Arc::new(encode_reply(&response))));
+                .unwrap_or_else(|_| plain(Response::Err(libc::EIO)));
+            let _ = tx.send(Some(Arc::new(encode_reply(reply))));
         });
         Some(rx)
     }
 
-    fn handle(&self, request: Request) -> Response {
+    fn handle(&self, request: Request) -> Reply {
+        // Before looking at anything: changes from here on are numbered higher.
+        let seen = self.watcher.as_ref().map_or(0, |w| w.seen());
         let trace = std::env::var_os("MOSHFS_TEST_TRACE").is_some().then(|| match &request {
             Request::Commit { path, len, base, patch, .. } => format!(
                 "Commit {} len={len} base={} patch={}",
@@ -522,16 +582,44 @@ impl State {
                 | Request::CreateFile { .. }
                 | Request::Commit { .. }
         );
+        // What it changes isn't reported back to the client until it's done
+        // and recorded as ours.
+        let touched = touched_paths(&request);
+        let removes: Vec<Vec<u8>> = match &request {
+            Request::Unlink { path, .. } | Request::Rmdir { path } => vec![path.clone()],
+            Request::Rename { from, flags, .. } if flags & libc::RENAME_EXCHANGE == 0 => vec![from.clone()],
+            _ => Vec::new(),
+        };
+        self.own.begin(&touched);
+        MADE_WATCHED.set(false);
         let response = match self.dispatch(request) {
             Ok(response) => response,
             Err(e) => Response::Err(e.raw_os_error().unwrap_or(libc::EIO)),
         };
+        let watched = MADE_WATCHED.get();
         match &response {
-            Response::Attr(a) | Response::Committed { attr: a, .. } if changes && a.ino != 0 => {
-                self.own_versions.lock().unwrap().insert(a.ino, a.version());
+            // (A conflict left the server's file as someone else made it.)
+            Response::Attr(a) | Response::Committed { attr: a, conflict: None, .. } if changes && a.ino != 0 => {
+                self.own.versions.lock().unwrap().insert(a.ino, a.version());
             }
             _ => {}
         }
+        if !matches!(response, Response::Err(_)) {
+            for p in &removes {
+                self.own.removed(p);
+            }
+            // Their directories changed too (times, size): as we left them.
+            // (Anyone else's change there is reported for what it changed.)
+            let mut dirs: Vec<&[u8]> = touched.iter().map(|p| parent_of(p)).collect();
+            dirs.dedup();
+            for dir in dirs {
+                if let Ok(m) = self.resolve(dir).and_then(fs::symlink_metadata) {
+                    let a = attr_of(&m);
+                    self.own.versions.lock().unwrap().insert(a.ino, a.version());
+                }
+            }
+        }
+        self.own.end(&touched);
         if let Some(t) = trace {
             let outcome = match &response {
                 Response::Err(e) => format!("errno {e}"),
@@ -540,15 +628,19 @@ impl State {
             };
             log!("[trace] {t} -> {outcome}");
         }
-        response
+        Reply { seen, watched, response }
     }
 
     fn dispatch(&self, request: Request) -> io::Result<Response> {
         Ok(match request {
             Request::Stat { path } => Response::Attr(attr_of(&fs::symlink_metadata(self.resolve(&path)?)?)),
-            Request::ReadDir { path } => {
+            Request::ReadDir { path, watch } => {
+                let dir = self.resolve(&path)?;
+                // Watch first: what changes after the read is then noticed.
+                let watched = watch && self.watcher.as_ref().is_some_and(|w| w.watch(&path, &dir));
+                let dir_attr = watch.then(|| fs::symlink_metadata(&dir).ok().map(|m| attr_of(&m))).flatten();
                 let mut entries = Vec::new();
-                for entry in fs::read_dir(self.resolve(&path)?)? {
+                for entry in fs::read_dir(dir)? {
                     let entry = entry?;
                     entries.push(DirEntry {
                         name: entry.file_name().into_vec(),
@@ -556,7 +648,7 @@ impl State {
                         attr: entry.metadata().ok().map(|m| attr_of(&m)),
                     });
                 }
-                Response::Entries(entries)
+                Response::Entries { entries, watched, dir: dir_attr }
             }
             Request::ReadLink { path } => {
                 Response::Link(fs::read_link(self.resolve(&path)?)?.into_os_string().into_vec())
@@ -629,8 +721,15 @@ impl State {
                 Response::Attr(attr_of(&meta))
             }
             Request::Mkdir { path, mode } => {
-                let path = self.resolve_entry(&path)?;
+                let rel = path;
+                let path = self.resolve_entry(&rel)?;
                 fs::DirBuilder::new().mode(mode & 0o7777).create(&path)?;
+                // Watch it at once (the client will list it, as it fills
+                // it): it's ours and empty, unless someone was quick.
+                if let Some(w) = &self.watcher {
+                    let watched = w.watch(&rel, &path) && fs::read_dir(&path).is_ok_and(|mut d| d.next().is_none());
+                    MADE_WATCHED.set(watched);
+                }
                 Response::Attr(attr_of(&fs::symlink_metadata(&path)?))
             }
             Request::Mknod { path, mode, rdev } => {
@@ -762,7 +861,7 @@ impl State {
     /// Whether `current` is still the version this session's own last change
     /// left the file at (so nobody else changed it since).
     fn ours(&self, current: &Version) -> bool {
-        self.own_versions.lock().unwrap().get(&current.ino).is_some_and(|v| v.same_content(current))
+        self.own.versions.lock().unwrap().get(&current.ino).is_some_and(|v| v.same_content(current))
     }
 
     /// Write a new content for `path` if it is still at version `base`; see
@@ -1155,7 +1254,7 @@ fn ino_of(m: &fs::Metadata) -> u64 {
     }
 }
 
-fn attr_of(m: &fs::Metadata) -> Attr {
+pub(crate) fn attr_of(m: &fs::Metadata) -> Attr {
     Attr {
         ino: ino_of(m),
         size: m.size(),
