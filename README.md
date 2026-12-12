@@ -324,6 +324,10 @@ to build the bundled OpenSSL. On Fedora:
     cargo build --release
     cargo test
 
+For an official release, `cargo build --profile dist` (in `target/dist/`)
+optimizes the whole program as one unit: about 12% smaller, but it takes
+much longer to link, so it isn't the everyday build.
+
 The client needs FUSE (`/dev/fuse` and `fusermount3`, standard on Linux)
 and Linux 5.2 or newer (FUSE protocol 7.31).
 

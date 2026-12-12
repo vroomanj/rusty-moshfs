@@ -45,3 +45,10 @@ lto = "thin"
 inherits = "release"
 strip = false
 debug = 1
+
+# Official releases: whole-program optimization, about 12% smaller, at the
+# cost of much longer link times. cargo build --profile dist
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
