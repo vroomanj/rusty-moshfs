@@ -165,7 +165,10 @@ pub fn mount(args: MountArgs) -> Result<()> {
     let (local_uid, local_gid) = unsafe { (libc::getuid(), libc::getgid()) };
     let idmap = IdMap { remote_uid: rpc.remote_ids.uid, remote_gid: rpc.remote_ids.gid, local_uid, local_gid };
     let session = rpc.clone();
-    let fs = MoshFs::new(runtime.handle().clone(), rpc, idmap, args.read_only, cached, abort_rx, phase);
+    // For telling the kernel what changed on the server; the session it
+    // belongs to exists only once mounted.
+    let notifier = Arc::new(std::sync::OnceLock::new());
+    let fs = MoshFs::new(runtime.handle().clone(), rpc, idmap, args.read_only, cached, abort_rx, phase, notifier.clone());
     let options = [
         fuser::MountOption::FSName(format!("moshfs:{}", args.remote)),
         fuser::MountOption::Subtype("moshfs".into()),
@@ -174,7 +177,11 @@ pub fn mount(args: MountArgs) -> Result<()> {
         fuser::MountOption::NoSuid,
         fuser::MountOption::DefaultPermissions,
     ];
-    if let Err(e) = fuser::mount2(fs, &args.mountpoint, &options) {
+    let mounted = fuser::Session::new(fs, &args.mountpoint, &options).and_then(|mut session| {
+        let _ = notifier.set(session.notifier());
+        session.run()
+    });
+    if let Err(e) = mounted {
         // Don't leave the server waiting a day for a client that never comes.
         runtime.block_on(session.shutdown());
         return Err(e).context("mount failed");

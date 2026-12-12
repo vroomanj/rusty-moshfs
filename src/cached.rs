@@ -186,7 +186,26 @@ pub struct Cached {
     unresponsive_until: Mutex<Option<Instant>>,
     /// What the server's change notices vouch for.
     trust: Trust,
+    /// Told what the kernel must forget (see `on_kernel_changes`).
+    kernel: std::sync::OnceLock<KernelHook>,
 }
+
+/// What changed on the server, for the kernel's caches: names (paths) whose
+/// directory entry must go, paths whose inode's attributes and pages must
+/// go, or everything.
+#[derive(Debug, Default)]
+pub struct KernelChanges {
+    pub names: Vec<Vec<u8>>,
+    pub inodes: Vec<Vec<u8>>,
+    pub all: bool,
+}
+
+pub type KernelHook = Box<dyn Fn(KernelChanges) + Send + Sync>;
+
+/// How long the kernel may keep what notices vouch for: it's told to forget
+/// it when it changes (`on_kernel_changes`), so this only bounds how often
+/// it asks.
+const KERNEL_TRUSTED: Duration = Duration::from_secs(60);
 
 /// A fetch time long past, for an entry to check with the server again.
 /// (0 means something else: the last upload failed.)
@@ -222,6 +241,7 @@ impl Cached {
             stale_listings: Mutex::new(foldhash::HashSet::default()),
             unresponsive_until: Mutex::new(None),
             trust: Trust::default(),
+            kernel: std::sync::OnceLock::new(),
         })
         .with_notices()
     }
@@ -268,8 +288,56 @@ impl Cached {
         }
     }
 
+    /// Have `f` told what the kernel must forget as notices arrive.
+    pub fn on_kernel_changes(&self, f: KernelHook) {
+        let _ = self.kernel.set(f);
+    }
+
+    /// How long the kernel may keep `path`'s entry and attributes: long if
+    /// notices vouch for them (and no change of ours is on its way, which
+    /// may change them, its inode number say), else `attr_ttl`.
+    pub fn kernel_ttl(&self, path: &[u8], node: &Node) -> Duration {
+        if !node.dirty && node.fetched_at > STALE && self.trust.attrs_current(path) && !self.up.is_pending(path) {
+            KERNEL_TRUSTED
+        } else {
+            self.attr_ttl
+        }
+    }
+
+    /// For a directory whose listing notices vouch for, a fingerprint of
+    /// its entries (see `names_hash`); None if it isn't vouched for.
+    pub fn trusted_listing_hash(&self, path: &[u8]) -> Option<u64> {
+        let dir = self.cache.get(path)?;
+        if !dir.listing || self.listing_stale(path) || !self.trust.listing_current(path) {
+            return None;
+        }
+        let children = self.cache.children(path);
+        Some(names_hash(children.iter().map(|(name, node)| (name.as_slice(), node.attr.kind))))
+    }
+
     /// Something changed on the server: check it again before using it.
     fn notice(&self, event: NoticeEvent) {
+        let kernel = match &event {
+            NoticeEvent::Batch { notices, .. } => {
+                let mut k = KernelChanges::default();
+                for change in &notices.changes {
+                    match change {
+                        crate::proto::Change::Gone(p) => {
+                            k.names.push(p.clone());
+                            k.inodes.push(p.clone());
+                        }
+                        crate::proto::Change::Attr(p) | crate::proto::Change::Entries(p) => k.inodes.push(p.clone()),
+                        // Ours: the kernel saw the change being made.
+                        crate::proto::Change::Attrs(..) => {}
+                        crate::proto::Change::All => k.all = true,
+                    }
+                }
+                k
+            }
+            // Whatever it was told to keep for long may be out of date.
+            NoticeEvent::Lost { .. } => KernelChanges { all: true, ..KernelChanges::default() },
+            NoticeEvent::Started { .. } => KernelChanges::default(),
+        };
         if std::env::var_os("MOSHFS_TEST_TRACE").is_some() {
             if let NoticeEvent::Batch { notices, .. } = &event {
                 let kinds: Vec<&str> = notices.changes.iter().map(|c| match c {
@@ -304,6 +372,11 @@ impl Cached {
             invalid.listings.into_iter().filter(|dir| self.cache.get(dir).is_some_and(|n| n.listing)).collect();
         if !listed.is_empty() {
             self.stale_listings.lock().unwrap().extend(listed);
+        }
+        if let Some(f) = self.kernel.get() {
+            if kernel.all || !kernel.names.is_empty() || !kernel.inodes.is_empty() {
+                f(kernel);
+            }
         }
     }
 
@@ -1706,6 +1779,20 @@ impl Cached {
             Err(e) => Err(e),
         }
     }
+}
+
+/// A fingerprint of a directory's entries (names and kinds, in any order),
+/// to tell whether a listing the kernel kept is still the same.
+pub fn names_hash<'a>(entries: impl Iterator<Item = (&'a [u8], Kind)>) -> u64 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    static STATE: std::sync::OnceLock<foldhash::fast::RandomState> = std::sync::OnceLock::new();
+    let state = STATE.get_or_init(Default::default);
+    entries.fold(0u64, |acc, (name, kind)| {
+        let mut h = state.build_hasher();
+        name.hash(&mut h);
+        kind.hash(&mut h);
+        acc.wrapping_add(h.finish())
+    })
 }
 
 pub fn join(dir: &[u8], name: &[u8]) -> Vec<u8> {

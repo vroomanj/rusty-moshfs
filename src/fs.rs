@@ -11,10 +11,11 @@
 //! server ("direct").
 
 use crate::cache::LOCAL_INO;
-use crate::cached::{Cached, Obj, Opened, FLUSH_AFTER};
+use crate::cached::{Cached, KernelChanges, Obj, Opened, FLUSH_AFTER};
 use crate::client::Rpc;
 use crate::proto::{self, Attr, Kind, Request as P, Response, SetTime};
 use fuser::{
+    consts,
     FileAttr, FileType, Filesystem, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
     ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
 };
@@ -301,7 +302,168 @@ impl Inodes {
 }
 
 /// A directory's entries: inode, type, name, and attributes if known.
-type DirListing = Vec<(u64, FileType, OsString, Option<FileAttr>)>;
+/// (inode, kind, name, attributes and how long the kernel may keep them)
+type DirListing = Vec<(u64, FileType, OsString, Option<(FileAttr, Duration)>)>;
+
+/// An open directory: its listing, or (when the kernel has one kept) the
+/// means to build it if the kernel asks after all.
+enum Dir {
+    Built(DirListing),
+    Deferred(u64, PathBuf),
+}
+
+/// What building a listing needs, apart from the file system itself.
+struct Lister {
+    rpc: Arc<Rpc>,
+    cached: Option<Arc<Cached>>,
+    inodes: Arc<Mutex<Inodes>>,
+    idmap: IdMap,
+    dir_given: Arc<Mutex<HashMap<u64, u64>>>,
+}
+
+impl Lister {
+    /// The listing of directory `ino` at `path`; with the cache, also
+    /// recorded as what the kernel was given.
+    async fn build(&self, ino: u64, path: &Path) -> Result<DirListing, i32> {
+        let idmap = self.idmap;
+        // (name, kind, cached node and how long the kernel may keep it, server attributes)
+        let entries: Vec<(Vec<u8>, Kind, Option<(Duration, crate::cache::Node)>, Option<Attr>)> = match &self.cached {
+            // An entry's attributes go with it only if they're fresh
+            // themselves: a listing can be current (no names added or
+            // removed) while a file in it was rewritten on the server.
+            // Without them, the kernel looks the entry up when needed.
+            Some(c) => {
+                let dir = bytes(path);
+                let children = c.list(&dir).await?;
+                let hash = crate::cached::names_hash(children.iter().map(|(name, node)| (name.as_slice(), node.attr.kind)));
+                self.dir_given.lock().unwrap().insert(ino, hash);
+                children
+                    .into_iter()
+                    .map(|(name, node)| {
+                        let child = crate::cached::join(&dir, &name);
+                        let kind = node.attr.kind;
+                        let fresh = c.usable(&child, &node).then(|| (c.kernel_ttl(&child, &node), node));
+                        (name, kind, fresh, None)
+                    })
+                    .collect()
+            }
+            None => match self.rpc.call(P::ReadDir { path: bytes(path), watch: false }).await? {
+                Response::Entries { entries, .. } => entries.into_iter().map(|e| (e.name, e.kind, None, e.attr)).collect(),
+                _ => return Err(EIO),
+            },
+        };
+        let mut inodes = self.inodes.lock().unwrap();
+        let parent_ino = path.parent().map_or(ROOT_INO, |p| inodes.ino_for(p, None));
+        let mut listing = vec![
+            (ino, FileType::Directory, OsString::from("."), None),
+            (parent_ino, FileType::Directory, OsString::from(".."), None),
+        ];
+        for (name, kind, node, attr) in entries {
+            let name = OsString::from_vec(name);
+            // (Identity only from fresh attributes: a stale one could merge
+            // two different files.)
+            let fresh = node.as_ref().map(|(_, n)| &n.attr).or(attr.as_ref());
+            let child = inodes.ino_for(&path.join(&name), fresh);
+            let attr = match (&self.cached, node, attr) {
+                (Some(c), Some((valid, node)), _) => Some((to_fuse(child, &c.effective(child, &node), idmap), valid)),
+                (_, _, Some(a)) => Some((to_fuse(child, &a, idmap), ttl())),
+                _ => None,
+            };
+            listing.push((child, file_type(kind), name, attr));
+        }
+        Ok(listing)
+    }
+}
+
+fn fill_readdir(listing: &DirListing, offset: i64, mut reply: ReplyDirectory) {
+    for (i, (ino, kind, name, _)) in listing.iter().enumerate().skip(offset.max(0) as usize) {
+        if reply.add(*ino, (i + 1) as i64, *kind, name) {
+            break; // reply buffer is full; the kernel will ask again
+        }
+    }
+    reply.ok();
+}
+
+fn fill_readdirplus(listing: &DirListing, offset: i64, mut reply: fuser::ReplyDirectoryPlus, inodes: &Mutex<Inodes>, idmap: IdMap) {
+    let mut inodes = inodes.lock().unwrap();
+    for (i, (ino, kind, name, attr)) in listing.iter().enumerate().skip(offset.max(0) as usize) {
+        let dot = name == "." || name == "..";
+        // Unknown attributes: a placeholder the kernel won't keep.
+        let (attr, valid) = match attr {
+            Some((a, valid)) => (*a, *valid),
+            None => {
+                let mut blank = to_fuse(*ino, &blank_attr(Kind::File), idmap);
+                blank.kind = *kind;
+                (blank, Duration::ZERO)
+            }
+        };
+        if reply.add(*ino, (i + 1) as i64, name, &valid, &attr, 0) {
+            break; // reply buffer is full; the kernel will ask again
+        }
+        if !dot {
+            *inodes.lookups.entry(*ino).or_insert(0) += 1;
+        }
+    }
+    reply.ok();
+}
+
+/// Something the kernel must forget.
+enum Forget {
+    /// A directory entry (or the record that there's none).
+    Name { parent: u64, name: OsString },
+    /// An inode's attributes and cached pages.
+    Inode(u64),
+}
+
+/// Tell the kernel what to forget, on a thread of its own: forgetting an
+/// entry waits for its directory's lock, which a request in progress there
+/// may hold until it's answered.
+fn start_forgetting(notifier: Arc<std::sync::OnceLock<fuser::Notifier>>) -> std::sync::mpsc::Sender<Vec<Forget>> {
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<Forget>>();
+    let _ = std::thread::Builder::new().name("moshfs-forget".into()).spawn(move || {
+        while let Ok(batch) = rx.recv() {
+            let Some(n) = notifier.get() else { continue };
+            for f in batch {
+                // (Errors only mean the kernel didn't have it.)
+                let _ = match f {
+                    Forget::Name { parent, name } => n.inval_entry(parent, &name),
+                    Forget::Inode(ino) => n.inval_inode(ino, 0, 0),
+                };
+            }
+        }
+    });
+    tx
+}
+
+impl Inodes {
+    /// What the kernel must forget after `changes` on the server.
+    fn to_forget(&self, changes: &KernelChanges) -> Vec<Forget> {
+        let name_of = |path: &[u8]| -> Option<Forget> {
+            let (dir, name) = match path.iter().rposition(|&b| b == b'/') {
+                Some(i) => (&path[..i], &path[i + 1..]),
+                None if !path.is_empty() => (&path[..0], path),
+                None => return None,
+            };
+            let parent = *self.inos.get(dir)?;
+            Some(Forget::Name { parent, name: OsStr::from_bytes(name).to_os_string() })
+        };
+        if changes.all {
+            // Every inode's attributes and kept listing, but not the names
+            // themselves: dropping every name at once makes the kernel
+            // forget and look up everything in use again, and in that churn
+            // (with changes being made through the mount) names went missing.
+            // This is enough: a name gone from the server fails its next
+            // attribute check, and "not found" is only kept for `ttl()`.
+            let mut inos: Vec<u64> = self.inos.values().copied().collect();
+            inos.sort_unstable();
+            inos.dedup();
+            return inos.into_iter().map(Forget::Inode).collect();
+        }
+        let mut out: Vec<Forget> = changes.names.iter().filter_map(|p| name_of(p)).collect();
+        out.extend(changes.inodes.iter().filter_map(|p| self.inos.get(p.as_slice())).map(|&ino| Forget::Inode(ino)));
+        out
+    }
+}
 
 /// An open file.
 enum Handle {
@@ -359,7 +521,10 @@ pub struct MoshFs {
     cached: Option<Arc<Cached>>,
     inodes: Arc<Mutex<Inodes>>,
     handles: Arc<Handles>,
-    dirs: Arc<Mutex<HashMap<u64, DirListing>>>,
+    dirs: Arc<Mutex<HashMap<u64, Dir>>>,
+    /// Per directory inode, a fingerprint of the entries of the listing the
+    /// kernel was last given (see `opendir`).
+    dir_given: Arc<Mutex<HashMap<u64, u64>>>,
     next_dh: Arc<AtomicU64>,
     /// Set when the user asks (with a second Ctrl-C) not to wait for
     /// queued changes at unmount.
@@ -378,8 +543,19 @@ impl MoshFs {
         cached: Option<Arc<Cached>>,
         abort: watch::Receiver<bool>,
         phase: Arc<std::sync::atomic::AtomicU8>,
+        notifier: Arc<std::sync::OnceLock<fuser::Notifier>>,
     ) -> Self {
         let inodes = Arc::new(Mutex::new(Inodes::new()));
+        if let Some(c) = &cached {
+            // Changes on the server: the kernel drops what it kept of them.
+            let (tx, inodes) = (Mutex::new(start_forgetting(notifier)), inodes.clone());
+            c.on_kernel_changes(Box::new(move |changes| {
+                let forget = inodes.lock().unwrap().to_forget(&changes);
+                if !forget.is_empty() {
+                    let _ = tx.lock().unwrap().send(forget);
+                }
+            }));
+        }
         if let Some(c) = &cached {
             TTL_MS.store(c.attr_ttl.as_millis() as u64, Ordering::Relaxed);
         }
@@ -409,6 +585,7 @@ impl MoshFs {
             inodes,
             handles: Arc::new(Handles::default()),
             dirs: Arc::new(Mutex::new(HashMap::new())),
+            dir_given: Arc::new(Mutex::new(HashMap::new())),
             next_dh: Arc::new(AtomicU64::new(1)),
             abort,
             phase,
@@ -418,6 +595,38 @@ impl MoshFs {
 
     fn path(&self, ino: u64) -> Option<PathBuf> {
         self.inodes.lock().unwrap().path(ino)
+    }
+
+    fn lister(&self) -> Lister {
+        Lister {
+            rpc: self.rpc.clone(),
+            cached: self.cached.clone(),
+            inodes: self.inodes.clone(),
+            idmap: self.idmap,
+            dir_given: self.dir_given.clone(),
+        }
+    }
+
+    /// Call `f` with directory handle `fh`'s listing, building it first if
+    /// it was left to the kernel's kept copy and the kernel asks after all.
+    fn with_listing(&self, fh: u64, f: impl FnOnce(Result<&DirListing, i32>) + Send + 'static) {
+        let deferred = match self.dirs.lock().unwrap().get(&fh) {
+            None => return f(Err(EBADF)),
+            Some(Dir::Built(listing)) => return f(Ok(listing)),
+            Some(Dir::Deferred(ino, path)) => (*ino, path.clone()),
+        };
+        let (lister, dirs) = (self.lister(), self.dirs.clone());
+        self.run(async move {
+            match lister.build(deferred.0, &deferred.1).await {
+                Ok(listing) => {
+                    f(Ok(&listing));
+                    if let Some(d) = dirs.lock().unwrap().get_mut(&fh) {
+                        *d = Dir::Built(listing);
+                    }
+                }
+                Err(errno) => f(Err(errno)),
+            }
+        });
     }
 
     /// Run a request's work right here on the FUSE thread if it can finish
@@ -683,7 +892,8 @@ impl Filesystem for MoshFs {
             match c.stat(&bytes(&path)).await {
                 Ok(node) => {
                     let ino = inodes.lock().unwrap().entry_ino(&path, Some(&node.attr));
-                    reply.entry(&ttl(), &to_fuse(ino, &c.effective(ino, &node), idmap), 0);
+                    let valid = c.kernel_ttl(&bytes(&path), &node);
+                    reply.entry(&valid, &to_fuse(ino, &c.effective(ino, &node), idmap), 0);
                 }
                 // Let the kernel remember that it doesn't exist (inode 0 is
                 // a negative entry): compilers and interpreters probe many
@@ -718,7 +928,10 @@ impl Filesystem for MoshFs {
         let idmap = self.idmap;
         self.run(async move {
             match c.stat(&bytes(&path)).await {
-                Ok(node) => reply.attr(&ttl(), &to_fuse(ino, &c.effective(ino, &node), idmap)),
+                Ok(node) => {
+                    let valid = c.kernel_ttl(&bytes(&path), &node);
+                    reply.attr(&valid, &to_fuse(ino, &c.effective(ino, &node), idmap))
+                }
                 Err(errno) => match fallback {
                     Some(a) => reply.attr(&ttl(), &to_fuse(ino, &a, idmap)),
                     None => reply.error(errno),
@@ -1276,103 +1489,49 @@ impl Filesystem for MoshFs {
         let Some(path) = self.path(ino) else {
             return reply.error(ENOENT);
         };
-        let (rpc, cached, inodes, dirs, next_dh, idmap) =
-            (self.rpc.clone(), self.cached.clone(), self.inodes.clone(), self.dirs.clone(), self.next_dh.clone(), self.idmap);
+        // The kernel keeps a listing it was given (FOPEN_CACHE_DIR), and
+        // drops it when told the directory changed. It may use it again
+        // (FOPEN_KEEP_CACHE) if notices vouch for the listing and its
+        // entries are still the ones it was given: then nothing needs
+        // building, unless it asks after all (it may have let it go).
+        if let Some(c) = &self.cached {
+            let given = self.dir_given.lock().unwrap().get(&ino).copied();
+            if given.is_some() && c.trusted_listing_hash(&bytes(&path)) == given {
+                let dh = self.next_dh.fetch_add(1, Ordering::SeqCst);
+                self.dirs.lock().unwrap().insert(dh, Dir::Deferred(ino, path));
+                return reply.opened(dh, consts::FOPEN_CACHE_DIR | consts::FOPEN_KEEP_CACHE);
+            }
+        }
+        let (lister, dirs, next_dh) = (self.lister(), self.dirs.clone(), self.next_dh.clone());
+        let cache_dir = if self.cached.is_some() { consts::FOPEN_CACHE_DIR } else { 0 };
         self.rt.spawn(async move {
-            // (name, kind, cached node, server attributes)
-            let entries: Vec<(Vec<u8>, Kind, Option<crate::cache::Node>, Option<Attr>)> = match &cached {
-                // An entry's attributes go with it only if they're fresh
-                // themselves: a listing can be current (no names added or
-                // removed) while a file in it was rewritten on the server.
-                // Without them, the kernel looks the entry up when needed.
-                Some(c) => match c.list(&bytes(&path)).await {
-                    Ok(children) => {
-                        let dir = bytes(&path);
-                        children
-                            .into_iter()
-                            .map(|(name, node)| {
-                                let fresh = c.usable(&crate::cached::join(&dir, &name), &node);
-                                (name, node.attr.kind, fresh.then_some(node), None)
-                            })
-                            .collect()
-                    }
-                    Err(errno) => return reply.error(errno),
-                },
-                None => match rpc.call(P::ReadDir { path: bytes(&path), watch: false }).await {
-                    Ok(Response::Entries { entries, .. }) => entries.into_iter().map(|e| (e.name, e.kind, None, e.attr)).collect(),
-                    Ok(_) => return reply.error(EIO),
-                    Err(errno) => return reply.error(errno),
-                },
-            };
-            let listing: DirListing = {
-                let mut inodes = inodes.lock().unwrap();
-                let parent_ino = path.parent().map_or(ROOT_INO, |p| inodes.ino_for(p, None));
-                let mut listing = vec![
-                    (ino, FileType::Directory, OsString::from("."), None),
-                    (parent_ino, FileType::Directory, OsString::from(".."), None),
-                ];
-                for (name, kind, node, attr) in entries {
-                    let name = OsString::from_vec(name);
-                    // (Identity only from fresh attributes: a stale one
-                    // could merge two different files.)
-                    let fresh = node.as_ref().map(|n| &n.attr).or(attr.as_ref());
-                    let child = inodes.ino_for(&path.join(&name), fresh);
-                    let attr = match (&cached, node, attr) {
-                        (Some(c), Some(node), _) => Some(to_fuse(child, &c.effective(child, &node), idmap)),
-                        (_, _, Some(a)) => Some(to_fuse(child, &a, idmap)),
-                        _ => None,
-                    };
-                    listing.push((child, file_type(kind), name, attr));
+            match lister.build(ino, &path).await {
+                Ok(listing) => {
+                    let dh = next_dh.fetch_add(1, Ordering::SeqCst);
+                    dirs.lock().unwrap().insert(dh, Dir::Built(listing));
+                    reply.opened(dh, cache_dir);
                 }
-                listing
-            };
-            let dh = next_dh.fetch_add(1, Ordering::SeqCst);
-            dirs.lock().unwrap().insert(dh, listing);
-            reply.opened(dh, 0);
+                Err(errno) => reply.error(errno),
+            }
         });
     }
 
-    fn readdir(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, offset: i64, mut reply: ReplyDirectory) {
-        let dirs = self.dirs.lock().unwrap();
-        let Some(listing) = dirs.get(&fh) else {
-            return reply.error(EBADF);
-        };
-        for (i, (ino, kind, name, _)) in listing.iter().enumerate().skip(offset.max(0) as usize) {
-            if reply.add(*ino, (i + 1) as i64, *kind, name) {
-                break; // reply buffer is full; the kernel will ask again
-            }
-        }
-        reply.ok();
+    fn readdir(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, offset: i64, reply: ReplyDirectory) {
+        self.with_listing(fh, move |listing| match listing {
+            Ok(listing) => fill_readdir(listing, offset, reply),
+            Err(errno) => reply.error(errno),
+        });
     }
 
     /// A listing with every entry's attributes, so `ls -l` needs no lookup
     /// per entry. Each entry given counts as a lookup (the kernel forgets
     /// them later), except "." and "..".
-    fn readdirplus(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, offset: i64, mut reply: fuser::ReplyDirectoryPlus) {
-        let dirs = self.dirs.lock().unwrap();
-        let Some(listing) = dirs.get(&fh) else {
-            return reply.error(EBADF);
-        };
-        let mut inodes = self.inodes.lock().unwrap();
-        for (i, (ino, kind, name, attr)) in listing.iter().enumerate().skip(offset.max(0) as usize) {
-            let dot = name == "." || name == "..";
-            // Unknown attributes: a placeholder the kernel won't keep.
-            let (attr, valid) = match attr {
-                Some(a) => (*a, ttl()),
-                None => {
-                    let mut blank = to_fuse(*ino, &blank_attr(Kind::File), self.idmap);
-                    blank.kind = *kind;
-                    (blank, Duration::ZERO)
-                }
-            };
-            if reply.add(*ino, (i + 1) as i64, name, &valid, &attr, 0) {
-                break; // reply buffer is full; the kernel will ask again
-            }
-            if !dot {
-                *inodes.lookups.entry(*ino).or_insert(0) += 1;
-            }
-        }
-        reply.ok();
+    fn readdirplus(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, offset: i64, reply: fuser::ReplyDirectoryPlus) {
+        let (inodes, idmap) = (self.inodes.clone(), self.idmap);
+        self.with_listing(fh, move |listing| match listing {
+            Ok(listing) => fill_readdirplus(listing, offset, reply, &inodes, idmap),
+            Err(errno) => reply.error(errno),
+        });
     }
 
     fn forget(&mut self, _req: &Request<'_>, ino: u64, nlookup: u64) {

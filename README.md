@@ -141,7 +141,7 @@ costs no round trips at all, after any pause:
 | `grep -r` over 2,000 files again, after 4 s | 4.4 s | 0.05 s |
 | `cp -a` 776 files in, sync, then `find -ls` after 4 s | 15.8 s | 0.05 s |
 | ...and `grep -r` | 15.4 s | 0.07 s |
-| content or permissions changed on the server show in the mount | 2.7-3.1 s (up to 6 s) | 0.03-0.09 s |
+| a change made on the server shows in the mount (`cat`, `stat`, `ls`) | 2.4-3.1 s (up to 6 s) | under 0.1 s |
 
 On a LAN (3.7 ms) the first two went from 1.06 s and 1.27 s to 0.02-0.04 s.
 
@@ -156,10 +156,19 @@ On a LAN (3.7 ms) the first two went from 1.06 s and 1.27 s to 0.02-0.04 s.
   news. For a directory changed only by you, only its new times are sent.
   Directories you create are watched from the start, so a tree you copy in
   is trusted as it goes up.
-- A new name or a deletion on the server reaches the cache at once, but
-  the kernel keeps its own record of names for `--attr-timeout` (3 s), so
-  `ls` can show it up to that much later. Changes to content and attributes
-  show at once.
+- The kernel's own caches are told too: what it kept of a changed entry,
+  file or directory listing is dropped at once (FUSE's invalidation
+  notices, from a thread of their own, since they wait for the directory's
+  lock). So the kernel may keep what notices vouch for much longer: 60 s
+  instead of `--attr-timeout` for attributes and names, and directory
+  listings until they change (`FOPEN_CACHE_DIR`; moshfs checks that the
+  names it last gave the kernel are still the ones it has before letting it
+  reuse them). Programs then often get answers without moshfs being asked
+  at all: on a local test, `lstat` of 7,500 known paths after a pause took
+  0.012-0.05 s instead of 0.05-0.12 s, and walking them (`find -ls`) 0.07 s
+  warm instead of 0.13 s. "Not found" is still kept only for
+  `--attr-timeout`. When the connection is lost (or notices were), the
+  kernel drops all the attributes and listings it kept.
 - When notices can't be relied on, the client falls back to rechecking:
   after losing the connection (until it lists again), when the server
   reports lost notices (inotify's queue overflowed), and for directories on
@@ -379,9 +388,13 @@ client; default one day).
 
 - Offline, changes in a directory the cache has never listed wait for the
   connection (the cache can't tell whether a name is taken there).
-- New and deleted names on the server can take up to `--attr-timeout` to
-  show in `ls`, though the cache knows at once (see **Change notices**):
-  telling the kernel to forget them needs fuser's notification channel.
+- After a lost connection the kernel drops every attribute and listing it
+  kept, but not the names themselves (dropping all at once made the kernel
+  look everything up again, and names went missing in that churn while
+  changes were being made). A name removed on the server meanwhile then
+  fails at its next attribute check instead. The single invalidations
+  notices bring are tested by `scripts/soak.py` only for changes in folders
+  the client reads, not for changes by others in a folder it is changing.
 - A file made through the mount shows an inode number of the client's own
   until the next remount, then the server's.
 - Writing to a large file you haven't read downloads it first (see above).
