@@ -94,6 +94,8 @@ struct ObjState {
     written: bool,
     /// Open handles.
     handles: usize,
+    /// Also open under another inode number (see `open_obj`).
+    aliased: bool,
 }
 
 /// The parts of a file changed since a known content: byte ranges written
@@ -198,6 +200,9 @@ pub struct KernelChanges {
     pub names: Vec<Vec<u8>>,
     pub inodes: Vec<Vec<u8>>,
     pub all: bool,
+    /// Files linked before they reached the server: (stand-in identity,
+    /// the server inode number it turned out to be).
+    pub adopted: Vec<(u64, u64)>,
 }
 
 pub type KernelHook = Box<dyn Fn(KernelChanges) + Send + Sync>;
@@ -257,6 +262,8 @@ impl Cached {
         self.up.on_done(Box::new(move |op, response, seen| {
             if let Some(me) = me.upgrade() {
                 me.own_change_done(op, response, seen);
+                let adopted = me.up.take_adopted();
+                me.tell_kernel(KernelChanges { adopted, ..KernelChanges::default() });
             }
         }));
         self
@@ -285,6 +292,14 @@ impl Cached {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn tell_kernel(&self, changes: KernelChanges) {
+        if changes.all || !changes.names.is_empty() || !changes.inodes.is_empty() || !changes.adopted.is_empty() {
+            if let Some(f) = self.kernel.get() {
+                f(changes);
+            }
         }
     }
 
@@ -319,14 +334,19 @@ impl Cached {
     fn notice(&self, event: NoticeEvent) {
         let kernel = match &event {
             NoticeEvent::Batch { notices, .. } => {
-                let mut k = KernelChanges::default();
+                // (Before names change: a name that comes back is then
+                // known for the file it is.)
+                let mut k = KernelChanges { adopted: self.up.take_adopted(), ..KernelChanges::default() };
                 for change in &notices.changes {
                     match change {
                         crate::proto::Change::Gone(p) => {
                             k.names.push(p.clone());
                             k.inodes.push(p.clone());
                         }
-                        crate::proto::Change::Attr(p) | crate::proto::Change::Entries(p) => k.inodes.push(p.clone()),
+                        crate::proto::Change::Attr(p) | crate::proto::Change::Entries(p) => {
+                            k.inodes.push(p.clone());
+                            k.inodes.extend(self.cache.other_names(p).into_iter().map(|(o, _)| o));
+                        }
                         // Ours: the kernel saw the change being made.
                         crate::proto::Change::Attrs(..) => {}
                         crate::proto::Change::All => k.all = true,
@@ -338,16 +358,21 @@ impl Cached {
             NoticeEvent::Lost { .. } => KernelChanges { all: true, ..KernelChanges::default() },
             NoticeEvent::Started { .. } => KernelChanges::default(),
         };
-        if std::env::var_os("MOSHFS_TEST_TRACE").is_some() {
+        if crate::tracing() {
             if let NoticeEvent::Batch { notices, .. } = &event {
-                let kinds: Vec<&str> = notices.changes.iter().map(|c| match c {
-                    crate::proto::Change::Entries(_) => "E",
-                    crate::proto::Change::Attr(_) => "A",
-                    crate::proto::Change::Attrs(..) => "D",
-                    crate::proto::Change::Gone(_) => "G",
-                    crate::proto::Change::All => "*",
-                }).collect();
-                say!("moshfs: [trace] {:.3} notices #{} {}", now_ms() as f64 / 1000.0, notices.seq, kinds.concat());
+                let show = |p: &[u8]| String::from_utf8_lossy(p).into_owned();
+                let changes: Vec<String> = notices
+                    .changes
+                    .iter()
+                    .map(|c| match c {
+                        crate::proto::Change::Entries(p) => format!("entries:{}", show(p)),
+                        crate::proto::Change::Attr(p) => format!("attr:{}", show(p)),
+                        crate::proto::Change::Attrs(p, _) => format!("ours:{}", show(p)),
+                        crate::proto::Change::Gone(p) => format!("gone:{}", show(p)),
+                        crate::proto::Change::All => "all".into(),
+                    })
+                    .collect();
+                say!("moshfs: [trace] {:.3} notices #{} {}", now_ms() as f64 / 1000.0, notices.seq, changes.join(" "));
             }
         }
         let invalid = self.trust.notice(event);
@@ -364,7 +389,12 @@ impl Cached {
                 }
             });
         }
-        for path in &invalid.nodes {
+        // A hard-linked file changed through one name: the kernel tells only
+        // that name's directory, so its other names are checked again too.
+        let others: Vec<Vec<u8>> =
+            invalid.nodes.iter().flat_map(|p| self.cache.other_names(p)).map(|(p, _)| p).collect();
+        self.trust.distrust(&others);
+        for path in invalid.nodes.iter().chain(&others) {
             self.cache.update(path, |n| n.fetched_at = n.fetched_at.min(STALE));
         }
         // (The cache first: `refresh` takes this lock inside the cache's.)
@@ -400,7 +430,7 @@ impl Cached {
                 result
             }
             Err(_) => {
-                if std::env::var_os("MOSHFS_TEST_TRACE").is_some() {
+                if crate::tracing() {
                     say!("moshfs: [trace] {:.3} no answer within {REVALIDATE_TIMEOUT:?}: using the cache for {UNRESPONSIVE_FOR:?}", now_ms() as f64 / 1000.0);
                 }
                 *self.unresponsive_until.lock().unwrap() = Some(Instant::now() + UNRESPONSIVE_FOR);
@@ -446,7 +476,9 @@ impl Cached {
                 && (self.up.file_changed_since(server_ino, sent)
                     || (node.attr.ino != server_ino && self.up.file_changed_since(node.attr.ino, sent)))
         };
-        self.cache.write(|tx| {
+        let is_file = attr.kind != Kind::Dir;
+        let version = attr.version();
+        let stored = self.cache.write(|tx| {
             tx.modify(path, |current| match current {
                 // Keep the local state: changes on their way to the server,
                 // or content open right now. An open file's cached content
@@ -482,7 +514,30 @@ impl Cached {
                     dirty: false,
                 }),
             })
-        })
+        });
+        // Other names of the same file still showing an older version (it was
+        // linked or changed through this name by someone else): check them
+        // again rather than trust them.
+        if is_file && stored.is_some() {
+            let stale: Vec<Vec<u8>> = self
+                .cache
+                .other_names(path)
+                .into_iter()
+                .filter(|(p, n)| !n.dirty && n.version != Some(version) && !self.up.is_pending(p))
+                .map(|(p, _)| p)
+                .collect();
+            if !stale.is_empty() {
+                self.trust.distrust(&stale);
+                for p in &stale {
+                    self.cache.update(p, |n| n.fetched_at = n.fetched_at.min(STALE));
+                }
+                // The kernel may be keeping the file's old attributes too.
+                if let Some(f) = self.kernel.get() {
+                    f(KernelChanges { inodes: stale, ..KernelChanges::default() });
+                }
+            }
+        }
+        stored
     }
 
     /// Attributes as programs should see them: for content changed locally,
@@ -559,9 +614,11 @@ impl Cached {
         let sent = Instant::now();
         match self.ask(Request::Stat { path: path.to_vec() }, have_fallback).await {
             Ok((Response::Attr(a), seen)) => {
-                let is_dir = a.kind == Kind::Dir;
+                let (is_dir, version) = (a.kind == Kind::Dir, a.version());
                 let node = self.refresh(path, a, sent).ok_or(libc::ENOENT)?;
-                self.trust.stated(path, seen, is_dir);
+                if node.version == Some(version) {
+                    self.trust.stated(path, seen, is_dir);
+                }
                 Ok(node)
             }
             Ok(_) => Err(libc::EIO),
@@ -571,6 +628,7 @@ impl Cached {
                     && !self.up.changed_since(path, sent)
                 {
                     self.cache.remove_tree(path);
+                    self.tell_kernel(KernelChanges { names: vec![path.to_vec()], ..KernelChanges::default() });
                 }
                 Err(libc::ENOENT)
             }
@@ -620,28 +678,46 @@ impl Cached {
                     present.insert(e.name.clone());
                     if let Some(a) = &e.attr {
                         let p = child(&e.name);
-                        if self.refresh(&p, a.clone(), sent).is_some() {
+                        // Vouched for only if the server's attributes were
+                        // taken (not if local changes were kept instead).
+                        if self.refresh(&p, a.clone(), sent).is_some_and(|n| n.version == Some(a.version())) {
                             vouched.push((p, a.kind == Kind::Dir));
                         }
                     }
                 }
+                let mut known: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+                let mut kernel = KernelChanges::default();
                 for (name, node) in self.cache.children(path) {
                     let p = child(&name);
+                    known.insert(name.clone());
                     if !present.contains(&name)
                         && !node.dirty
                         && !self.up.is_pending(&p)
                         && !self.up.changed_since(&p, sent)
                     {
                         self.cache.remove_tree(&p);
+                        kernel.names.push(p);
                     }
                 }
+                // Names gone or new on the server that no notice told of
+                // (the directory wasn't watched): the kernel may be keeping
+                // an entry for them, or the record that there's none.
+                // (New names only where there was a listing before: a first
+                // listing would name everything.)
+                if have_fallback {
+                    kernel.names.extend(entries.iter().filter(|e| !known.contains(&e.name)).map(|e| child(&e.name)));
+                }
+                self.tell_kernel(kernel);
                 self.cache.update(path, |d| {
                     d.listing = true;
                     d.fetched_at = now_ms();
                 });
                 // Its own attributes too (before the listing counts as
                 // fresh: a changed version marks it stale).
-                let own = dir_attr.is_some_and(|a| self.refresh(path, a, sent).is_some());
+                let own = dir_attr.is_some_and(|a| {
+                    let version = a.version();
+                    self.refresh(path, a, sent).is_some_and(|n| n.version == Some(version))
+                });
                 self.stale_listings.lock().unwrap().remove(path);
                 self.trust.listed(path, seen, watched, own, &vouched);
                 Ok(())
@@ -801,6 +877,18 @@ impl Cached {
             obj.state.lock().unwrap().handles += 1;
             return Ok(obj.clone());
         }
+        // The same content open under another inode: the kernel can hold
+        // two for one file for a while (a hard link's name that moved to an
+        // inode of its own, then back). One open copy for both, so a write
+        // through either shows through the other at once, as on a disk.
+        if let Some(obj) = objs.values().find(|o| o.state.lock().unwrap().id == id).cloned() {
+            let mut st = obj.state.lock().unwrap();
+            st.handles += 1;
+            st.aliased = true;
+            drop(st);
+            objs.insert(ino, obj.clone());
+            return Ok(obj);
+        }
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -820,6 +908,7 @@ impl Cached {
             closed: false,
             written: false,
             handles: 1,
+            aliased: false,
         };
         let obj = Arc::new(Obj { state: Mutex::new(state), arrived: tokio::sync::Notify::new() });
         objs.insert(ino, obj.clone());
@@ -1257,10 +1346,14 @@ impl Cached {
         let patch = std::mem::take(&mut st.changes).patch(len);
         drop(st);
         self.cache.set_object_size(id, len);
-        // A file deleted while open is not uploaded.
-        let path = path?;
-        let node = self.cache.get(path).map_or(0, |n| n.nid);
-        Some(self.up.enqueue_upload(Op::Store { path: path.to_vec(), object: id, node }, patch))
+        // A file deleted while open is not uploaded. (Unless it still has
+        // another name the kernel's inode lost track of: a hard link.)
+        let path = match path {
+            Some(p) => p.to_vec(),
+            None => self.cache.name_of_object(id)?,
+        };
+        let node = self.cache.get(&path).map_or(0, |n| n.nid);
+        Some(self.up.enqueue_upload(Op::Store { path, object: id, node }, patch))
     }
 
     pub fn release(&self, ino: u64, obj: &Arc<Obj>, path: Option<&[u8]>) {
@@ -1277,9 +1370,14 @@ impl Cached {
         st.handles -= 1;
         if st.handles == 0 {
             let id = st.id;
+            let aliased = st.aliased;
             drop(st);
             if objs.get(&ino).is_some_and(|o| Arc::ptr_eq(o, obj)) {
                 objs.remove(&ino);
+            }
+            if aliased {
+                // (Under every inode it was open as.)
+                objs.retain(|_, o| !Arc::ptr_eq(o, obj));
             }
             drop(objs);
             self.cache.unpin(id);
@@ -1297,7 +1395,7 @@ impl Cached {
         if !tokio::task::spawn_blocking(move || cache.flush()).await.unwrap_or(false) {
             return Err(libc::EIO);
         }
-        let trace = std::env::var_os("MOSHFS_TEST_TRACE").is_some();
+        let trace = crate::tracing();
         if trace {
             say!("moshfs: [trace] {:.3} fsync waits for {id:?}", now_ms() as f64 / 1000.0);
         }

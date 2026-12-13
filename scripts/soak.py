@@ -7,8 +7,12 @@ or the same error, and the same data read). After every round the mount, and
 after `sync` the server's real directory too, must equal the reference.
 Faults are injected between and during rounds: dropped replies (retries),
 the server frozen (the client works offline), unmount and remount, kill -9
-of the client after a sync, and changes made directly on the server in a
-folder the client only reads, which must show up within --attr-timeout.
+of the client after a sync, changes made directly on the server in a
+folder the client only reads, which must show up within --attr-timeout,
+and changes by "someone else" on the server in the folders the client is
+working in, while its own changes are still on their way: to names it
+hasn't touched since its last sync, so both sets of changes must survive
+and the mount must soon show them all.
 
     scripts/soak.py                         # a random seed, default rounds
     scripts/soak.py --seed 42 --rounds 30   # reproduce / run longer
@@ -149,6 +153,11 @@ class Soak:
         # Open handles: slot -> (relative path, fd on the mount, fd on the reference)
         self.handles = {}
         self.ops_done = 0
+        # Paths the client changed (or tried to) since its last sync: someone
+        # else's changes stay clear of them, so neither side's are a conflict.
+        self.touched = set()
+        # How long the mount took to show someone else's changes, each time.
+        self.caught_up = []
 
     # ----- random choices --------------------------------------------------
 
@@ -158,6 +167,27 @@ class Soak:
         last = kind or self.rng.choice(["file", "file", "dir"])
         parts.append(self.rng.choice(NAMES_FILES if last == "file" else NAMES_DIRS))
         return "/".join(parts)
+
+    def touch(self, *paths):
+        self.touched.update(paths)
+
+    def clear_of_client(self, path):
+        """Whether `path` is clear of the client's unsynced changes: not one of
+        them, nor above or below one, nor a file it has open, nor another
+        name of a file among them (a hard link: the same file)."""
+        busy = self.touched | {p for p, _, _ in self.handles.values()}
+        if any(path == b or path.startswith(b + "/") or b.startswith(path + "/") for b in busy):
+            return False
+        def ino(p):
+            try:
+                s = os.lstat(os.path.join(self.R, p))
+                return s.st_ino if not stat.S_ISDIR(s.st_mode) else None
+            except OSError:
+                return None
+        # (Open files by what is open, wherever it has been renamed to since.)
+        open_files = {os.fstat(fr).st_ino for _, _, fr in self.handles.values()}
+        mine = ino(path)
+        return mine is None or mine not in {ino(b) for b in busy} | open_files
 
     def data(self):
         size = self.rng.choice([0, 1, 100, 4000, 20000, 70000, 300000])
@@ -209,18 +239,21 @@ class Soak:
         j = os.path.join
         if kind == "write":
             p, d = self.path("file"), self.data()
+            self.touch(p)
             def f(root):
                 with open(j(root, p), "wb") as fh:
                     fh.write(d)
             self.both(f"write {p} ({len(d)} bytes)", f)
         elif kind == "append":
             p, d = self.path("file"), self.data()[:5000]
+            self.touch(p)
             def f(root):
                 with open(j(root, p), "ab") as fh:
                     fh.write(d)
             self.both(f"append {len(d)} bytes to {p}", f)
         elif kind == "pwrite":
             p, d, off = self.path("file"), self.data()[:9000], r.choice([0, 7, 4096, 262140, 300000])
+            self.touch(p)
             def f(root):
                 fd = os.open(j(root, p), os.O_WRONLY)
                 try:
@@ -230,6 +263,7 @@ class Soak:
             self.both(f"pwrite {len(d)} bytes at {off} of {p}", f)
         elif kind == "truncate":
             p, n = self.path("file"), r.choice([0, 5, 4096, 262144, 400000])
+            self.touch(p)
             self.both(f"truncate {p} to {n}", lambda root: os.truncate(j(root, p), n))
         elif kind == "read":
             p = self.path("file")
@@ -239,23 +273,29 @@ class Soak:
             self.both(f"read {p}", f)
         elif kind == "mkdir":
             p = self.path("dir")
+            self.touch(p)
             self.both(f"mkdir {p}", lambda root: os.mkdir(j(root, p), 0o755))
         elif kind == "rmdir":
             p = self.path("dir")
+            self.touch(p)
             self.both(f"rmdir {p}", lambda root: os.rmdir(j(root, p)))
         elif kind == "unlink":
             p = self.path("file")
+            self.touch(p)
             self.both(f"unlink {p}", lambda root: os.unlink(j(root, p)))
         elif kind == "rename":
             a, b = self.path(), self.path()
             if r.random() < 0.3:
                 b = a.rsplit("/", 1)[0] + "/" + b.rsplit("/", 1)[-1] if "/" in a else b
+            self.touch(a, b)
             self.both(f"rename {a} -> {b}", lambda root: os.rename(j(root, a), j(root, b)))
         elif kind == "link":
             a, b = self.path("file"), self.path("file")
+            self.touch(a, b)
             self.both(f"link {a} -> {b}", lambda root: os.link(j(root, a), j(root, b)))
         elif kind == "symlink":
             p, target = self.path("file"), r.choice(["f0", "../d1/f2", "/nowhere", "d0"])
+            self.touch(p)
             self.both(f"symlink {p} -> {target}", lambda root: os.symlink(target, j(root, p)))
         elif kind == "readlink":
             p = self.path("file")
@@ -264,6 +304,7 @@ class Soak:
             # (Directories stay searchable: one without x can't be walked
             # to compare trees.)
             p, mode = self.path(), r.choice([0o600, 0o644, 0o755, 0o700])
+            self.touch(p)
             def f(root):
                 full = j(root, p)
                 if os.path.islink(full):
@@ -273,6 +314,7 @@ class Soak:
             self.both(f"chmod {p} {oct(mode)} (+x for a directory)", f)
         elif kind == "utime":
             p, t = self.path(), r.choice([1_000_000_000, 1_700_000_000])
+            self.touch(p)
             self.both(f"utime {p} {t}", lambda root: os.utime(j(root, p), (t, t), follow_symlinks=False))
         elif kind == "listdir":
             p = r.choice(["."] + [self.path("dir") for _ in range(3)])
@@ -295,6 +337,7 @@ class Soak:
         if slot not in self.handles:
             p = self.path("file")
             flags = r.choice([os.O_RDWR, os.O_RDWR | os.O_CREAT, os.O_RDWR | os.O_APPEND])
+            self.touch(p)
             fds = {}
             def f(root):
                 fds[root] = os.open(os.path.join(root, p), flags, 0o644)
@@ -310,7 +353,8 @@ class Soak:
         action = r.choice(["write", "read", "fstat", "close", "close"])
         if action == "write":
             d, off = self.data()[:20000], r.choice([0, 100, 300000])
-            self.both(f"pwrite {len(d)} at {off} via handle on {p}", lambda root: os.pwrite(fd[root], d, off))
+            extra = f" [data {d[:8].hex()}, reference inode {os.fstat(fr).st_ino}]" if os.environ.get("SOAK_DEBUG") else ""
+            self.both(f"pwrite {len(d)} at {off} via handle on {p}{extra}", lambda root: os.pwrite(fd[root], d, off))
         elif action == "read":
             self.both(f"read via handle on {p}",
                       lambda root: hashlib.sha256(os.pread(fd[root], 1 << 20, 0)).hexdigest())
@@ -396,16 +440,106 @@ class Soak:
                 if time.time() > deadline:
                     raise
 
+    def others_change(self):
+        """Someone else changes the server's copy of the client's folders,
+        directly (not through moshfs): one change, clear of the client's
+        unsynced ones. Made on the reference too."""
+        r, j = self.rng, os.path.join
+        kinds = ["write", "write", "append", "unlink", "mkdir", "rmdir", "rename", "rename", "chmod", "symlink"]
+        if not self.args.no_links:
+            kinds.append("link")
+        kind = r.choice(kinds)
+        for _ in range(20):
+            if kind in ("write", "append"):
+                p, d = self.path("file"), self.data()[:20000]
+                mode = "wb" if kind == "write" else "ab"
+                def f(root, p=p, d=d, mode=mode):
+                    with open(j(root, p), mode) as fh:
+                        fh.write(d)
+                desc, paths = f"{kind} {p} ({len(d)} bytes)", [p]
+            elif kind == "unlink":
+                p = self.path("file")
+                f, desc, paths = (lambda root, p=p: os.unlink(j(root, p))), f"unlink {p}", [p]
+            elif kind == "mkdir":
+                p = self.path("dir")
+                f, desc, paths = (lambda root, p=p: os.mkdir(j(root, p), 0o755)), f"mkdir {p}", [p]
+            elif kind == "rmdir":
+                p = self.path("dir")
+                f, desc, paths = (lambda root, p=p: os.rmdir(j(root, p))), f"rmdir {p}", [p]
+            elif kind == "rename":
+                a, b = self.path(), self.path()
+                f, desc, paths = (lambda root, a=a, b=b: os.rename(j(root, a), j(root, b))), f"rename {a} -> {b}", [a, b]
+            elif kind == "chmod":
+                p, m = self.path(), r.choice([0o600, 0o644, 0o755])
+                def f(root, p=p, m=m):
+                    full = j(root, p)
+                    if not os.path.islink(full):
+                        os.chmod(full, m | 0o100 if os.path.isdir(full) else m)
+                desc, paths = f"chmod {p} {oct(m)}", [p]
+            elif kind == "symlink":
+                p, t = self.path("file"), r.choice(["f0", "../d1/f2", "/nowhere"])
+                f, desc, paths = (lambda root, p=p, t=t: os.symlink(t, j(root, p))), f"symlink {p} -> {t}", [p]
+            else:
+                a, b = self.path("file"), self.path("file")
+                f, desc, paths = (lambda root, a=a, b=b: os.link(j(root, a), j(root, b), follow_symlinks=False)), f"link {a} -> {b}", [a, b]
+            # (Going through a symlink reaches its target, which must be
+            # clear too: so leave symlinks alone, as a written file or as a
+            # directory on the way.)
+            def via_link(p, last):
+                parts = p.split("/")
+                return any(os.path.islink(j(self.R, *parts[:i])) for i in range(1, len(parts) + last))
+            through_link = any(via_link(p, kind in ("write", "append")) for p in paths)
+            if all(self.clear_of_client(p) for p in paths) and not through_link:
+                break
+        else:
+            return  # nothing clear of the client's changes this time
+        at = time.time()
+        if os.environ.get("SOAK_DEBUG"):
+            def info(p):
+                try:
+                    st = os.lstat(os.path.join(self.E, p))
+                    return f"{st.st_ino}/{st.st_nlink}/{st.st_mtime_ns}"
+                except OSError:
+                    return "-"
+            desc += " [" + " ".join(f"{p}={info(p)}" for p in paths) + "]"
+        got, want = outcome(lambda: f(self.E)), outcome(lambda: f(self.R))
+        self.history.append(f"(someone else on the server, at {at:.3f}) {desc}: {got[0] if got[0] == 'ok' else got[1]}")
+        if got != want:
+            raise Mismatch(f"someone else's {desc} went differently on the server ({got}) and on the "
+                           f"reference ({want}): the two differ there, though the client hasn't changed it")
+
+    def catch_up(self):
+        """The mount must soon show what someone else changed."""
+        start = time.time()
+        while True:
+            try:
+                self.compare("the mount after someone else's changes", self.M, skip=(SERVER_ONLY,))
+                break
+            except (Mismatch, OSError) as e:
+                # (OSError: a name went away between listing and looking.)
+                if time.time() - start > 15:
+                    if isinstance(e, OSError):
+                        raise Mismatch(f"the mount still lists {e.filename}, which isn't there") from e
+                    raise
+                time.sleep(0.05)
+        self.caught_up.append(time.time() - start)
+
     # ----- rounds ----------------------------------------------------------
 
     def round(self, n):
         r = self.rng
-        fault = r.choice(["none", "none", "offline", "remount", "kill", "server"])
+        fault = r.choice(["none", "none", "offline", "remount", "kill", "server", "others"])
+        fault = self.args.fault or fault
         ops = self.args.ops
         print(f"round {n + 1}/{self.args.rounds}: {ops} operations, fault: {fault}", flush=True)
         frozen_at = r.randrange(ops // 4, ops // 2) if fault == "offline" else -1
         thaw_at = frozen_at + min(40, ops // 4)
+        others_at = set(r.sample(range(ops), min(5, ops))) if fault == "others" else set()
         for i in range(ops):
+            if i in others_at:
+                for _ in range(r.randint(1, 3)):
+                    self.others_change()
+                self.catch_up()
             if i == frozen_at:
                 self.history.append("(server frozen: offline)")
                 self.mount.freeze()
@@ -424,6 +558,7 @@ class Soak:
         self.compare("the mount", self.M, skip=(SERVER_ONLY,))
         self.close_handles()
         self.mount.sync()
+        self.touched.clear()
         self.compare("the server", self.E, skip=(SERVER_ONLY,))
         if fault == "remount":
             self.history.append("(unmount, mount again)")
@@ -463,6 +598,8 @@ def main():
                     help="also compare the trees after every N operations (finds the first one that differs)")
     ap.add_argument("--pace", type=float, default=0, help="milliseconds to wait between operations "
                     "(lets attributes expire mid-round, as on a slow or busy machine)")
+    ap.add_argument("--fault", choices=["none", "offline", "remount", "kill", "server", "others"],
+                    help="use this fault in every round (default: a random one each round)")
     ap.add_argument("--allow-unsearchable", action="store_true",
                     help="let chmod take x off directories (trees can't be compared then)")
     args = ap.parse_args()
@@ -479,7 +616,7 @@ def main():
     print(f"seed {args.seed} (replay: scripts/soak.py --seed {args.seed} --rounds {args.rounds} "
           f"--ops {args.ops}{f' --drop {args.drop}' if args.drop else ''}"
           f"{' --no-links' if args.no_links else ''}{' --allow-unsearchable' if args.allow_unsearchable else ''}"
-          f"{f' --pace {args.pace:g}' if args.pace else ''})",
+          f"{f' --pace {args.pace:g}' if args.pace else ''}{f' --fault {args.fault}' if args.fault else ''})",
           flush=True)
     soak = Soak(args, work)
     start = time.time()
@@ -493,6 +630,10 @@ def main():
         with open(os.path.join(work, "history.txt"), "w") as fh:
             fh.write("\n".join(soak.history) + "\n")
         print(f"all {len(soak.history)} operations: {os.path.join(work, 'history.txt')}")
+        if os.environ.get("SOAK_PAUSE"):
+            # A debugging aid: look at the mount as it was.
+            print(f"(still mounted on {soak.M} for {os.environ['SOAK_PAUSE']}s)", flush=True)
+            time.sleep(float(os.environ["SOAK_PAUSE"]))
         soak.mount.down()
         print(f"directories kept in {work}")
         sys.exit(1)
@@ -502,6 +643,10 @@ def main():
         raise
     soak.mount.down()
     print(f"ALL MATCHED: {soak.ops_done} operations in {time.time() - start:.0f}s")
+    if soak.caught_up:
+        t = sorted(soak.caught_up)
+        print(f"someone else's changes showed after {t[len(t) // 2]:.2f}s (median), {t[-1]:.2f}s (slowest), "
+              f"{len(t)} times")
     if not args.keep:
         shutil.rmtree(work, ignore_errors=True)
 

@@ -30,7 +30,7 @@ const GATHER: Duration = Duration::from_millis(5);
 /// How long a removal of ours counts as the reason a path is gone. The
 /// watcher sees it within milliseconds if its directory is watched; if not,
 /// the record must not stay to excuse someone else's removal later.
-const REMOVED_FOR: Duration = Duration::from_secs(5);
+const REMOVED_FOR: Duration = Duration::from_secs(1);
 /// Batches waiting to be sent on one connection; beyond that, the client is
 /// told to trust nothing it learned before (`Change::All`).
 const BACKLOG: usize = 1024;
@@ -48,12 +48,26 @@ const MASK: u32 = libc::IN_ATTRIB
     | libc::IN_DONT_FOLLOW
     | libc::IN_EXCL_UNLINK;
 
+#[derive(Default)]
+struct Left {
+    by_path: HashMap<Vec<u8>, Version>,
+    /// Inode -> the paths it was left at: a change to a file through one
+    /// name changes it under its other names too (hard links).
+    names: HashMap<u64, Vec<Vec<u8>>>,
+}
+
 /// What this session's own requests did, so their changes aren't sent back
 /// to the client that made them.
 #[derive(Default)]
 pub struct Own {
-    /// The version each inode was left at by our own last change to it.
+    /// The version each inode was left at by our own last change to it
+    /// (for conflicts: see `server::State::ours`).
     pub versions: Mutex<HashMap<u64, Version>>,
+    /// The version our own last change left at each path. What decides
+    /// whether a change is ours: inode numbers are reused, and times only
+    /// move every clock tick, so someone else's new file can match a
+    /// version we left on another (deleted) one; never at the same path.
+    left: Mutex<Left>,
     /// Paths our own requests removed (or moved away), and when: until the
     /// watcher has seen that happen (soon after: see `REMOVED_FOR`).
     gone: Mutex<HashMap<Vec<u8>, std::time::Instant>>,
@@ -83,6 +97,39 @@ impl Own {
         }
     }
 
+    /// Our own change left `version` at `path`.
+    pub fn left(&self, path: &[u8], version: Version) {
+        let mut guard = self.left.lock().unwrap();
+        let left = &mut *guard;
+        if left.by_path.len() > 100_000 {
+            *left = Left::default(); // (only costs notices of our own changes)
+        }
+        if let Some(old) = left.by_path.insert(path.to_vec(), version) {
+            if old.ino != version.ino {
+                if let Some(names) = left.names.get_mut(&old.ino) {
+                    names.retain(|p| p != path);
+                }
+            }
+        }
+        let names = left.names.entry(version.ino).or_default();
+        if !names.iter().any(|p| p == path) {
+            if names.len() >= 64 {
+                names.remove(0); // (a file renamed over and over: its old names)
+            }
+            names.push(path.to_vec());
+        }
+        // Its other names, as we left them, are of this version now too.
+        for other in names.iter() {
+            if let Some(v) = left.by_path.get_mut(other) {
+                if v.ino == version.ino {
+                    *v = version;
+                }
+            }
+        }
+    }
+
+    /// Our own request removed `path` (call only if its directory is
+    /// watched: the record is used up when the watcher sees it go).
     pub fn removed(&self, path: &[u8]) {
         let mut gone = self.gone.lock().unwrap();
         if gone.len() > 10_000 {
@@ -96,10 +143,19 @@ impl Own {
     }
 
     /// Whether what is at `path` now (`now`: its attributes, None if
-    /// nothing) is just what our own last change left there.
-    fn left_by_us(&self, path: &[u8], now: Option<&Attr>) -> bool {
+    /// nothing) is just what our own last change left there. `named`: the
+    /// question is about the name (it was added, removed or replaced), so a
+    /// record of our removing it is used up either way: if something is
+    /// there now, that removal isn't the last word, and must not later
+    /// excuse someone else's removal of the name.
+    fn left_by_us(&self, path: &[u8], now: Option<&Attr>, named: bool) -> bool {
         match now {
-            Some(a) => self.versions.lock().unwrap().get(&a.ino) == Some(&a.version()),
+            Some(a) => {
+                if named {
+                    self.gone.lock().unwrap().remove(path);
+                }
+                self.left.lock().unwrap().by_path.get(path) == Some(&a.version())
+            }
             None => self.gone.lock().unwrap().remove(path).is_some_and(|at| at.elapsed() < REMOVED_FOR),
         }
     }
@@ -131,6 +187,10 @@ pub struct Watcher {
 struct Watches {
     by_wd: std::collections::HashMap<i32, Vec<u8>>,
     by_path: BTreeMap<Vec<u8>, i32>,
+    /// Each watched directory's inode number: a directory moved along with
+    /// an ancestor whose own directory isn't watched sends no event, and
+    /// its path then names something else.
+    dir_ino: HashMap<i32, u64>,
     /// The system's limit on watches was reached.
     full: bool,
 }
@@ -176,16 +236,60 @@ impl Watcher {
         if !watchable(abs) {
             return false;
         }
-        let mut w = self.watches.lock().unwrap();
-        if let Some(&wd) = w.by_path.get(rel) {
-            if w.by_wd.get(&wd).is_some_and(|p| p == rel) {
-                return true;
+        let ino_of = |abs: &Path| std::fs::symlink_metadata(abs).ok().map(|m| std::os::unix::fs::MetadataExt::ino(&m));
+        let Some(ino) = ino_of(abs) else { return false };
+        // Watches found to follow a directory that moved away unseen: what
+        // was said under those names may be wrong, and is said again.
+        let mut stale = Vec::new();
+        let watched = {
+            let mut w = self.watches.lock().unwrap();
+            if let Some(&wd) = w.by_path.get(rel) {
+                if w.by_wd.get(&wd).is_some_and(|p| p == rel) {
+                    if w.dir_ino.get(&wd) == Some(&ino) {
+                        return true;
+                    }
+                    self.forget(&mut w, rel);
+                    stale.push(rel.to_vec());
+                }
             }
+            let mut watched = self.add_watch(&mut w, rel, abs, ino);
+            if let Err(Some(other)) = &watched {
+                if ino_of(&self.abs(other)) == Some(ino) {
+                    // The same directory under another name (a bind
+                    // mount): its notices would name only one of them.
+                    if crate::tracing() {
+                        log!("[trace] watch: {:?} is also known as {:?}", String::from_utf8_lossy(rel), String::from_utf8_lossy(other));
+                    }
+                } else {
+                    // It moved here from there, unseen.
+                    if crate::tracing() {
+                        log!("[trace] watch: {:?} moved here from {:?}", String::from_utf8_lossy(rel), String::from_utf8_lossy(other));
+                    }
+                    let other = other.clone();
+                    self.forget(&mut w, &other);
+                    stale.push(other);
+                    watched = self.add_watch(&mut w, rel, abs, ino);
+                }
+            }
+            watched.is_ok()
+        };
+        if !stale.is_empty() {
+            self.send(stale.into_iter().map(Change::Gone).collect());
         }
+        watched
+    }
+
+    fn abs(&self, rel: &[u8]) -> PathBuf {
+        if rel.is_empty() { self.root.clone() } else { self.root.join(std::ffi::OsStr::from_bytes(rel)) }
+    }
+
+    /// Watch directory `rel` (inode `ino`). Err(Some(path)): it already is,
+    /// as `path`.
+    fn add_watch(&self, w: &mut Watches, rel: &[u8], abs: &Path, ino: u64) -> Result<(), Option<Vec<u8>>> {
         if w.full {
-            return false;
+            return Err(None);
         }
-        let Ok(c) = CString::new(abs.as_os_str().as_bytes()) else { return false };
+        let Ok(c) = CString::new(abs.as_os_str().as_bytes()) else { return Err(None) };
         // SAFETY: valid fd and NUL-terminated path.
         let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), c.as_ptr(), MASK) };
         if wd < 0 {
@@ -194,18 +298,23 @@ impl Watcher {
                              directories listed from now on are checked on each use instead");
                 w.full = true;
             }
-            return false;
+            return Err(None);
         }
         match w.by_wd.get(&wd) {
-            // The same directory under another name (a bind mount): its
-            // notices would name only one of them.
-            Some(other) if other != rel => false,
+            Some(other) if other != rel => Err(Some(other.clone())),
             _ => {
                 w.by_wd.insert(wd, rel.to_vec());
                 w.by_path.insert(rel.to_vec(), wd);
-                true
+                w.dir_ino.insert(wd, ino);
+                Ok(())
             }
         }
+    }
+
+    /// Whether the directory `rel` is watched.
+    pub fn is_watched(&self, rel: &[u8]) -> bool {
+        let w = self.watches.lock().unwrap();
+        w.by_path.get(rel).is_some_and(|wd| w.by_wd.get(wd).is_some_and(|p| p == rel))
     }
 
     /// Notices for a new connection, as encoded frames; the first is empty.
@@ -272,10 +381,16 @@ impl Watcher {
                 marks.all = true;
                 continue;
             }
-            let Some(dir) = w.by_wd.get(&ev.wd).cloned() else { continue };
+            let Some(dir) = w.by_wd.get(&ev.wd).cloned() else {
+                if crate::tracing() && ev.mask & libc::IN_IGNORED == 0 {
+                    log!("[trace] watch: event {:#x} {:?} for unknown watch {}", ev.mask, String::from_utf8_lossy(name), ev.wd);
+                }
+                continue;
+            };
             if ev.mask & libc::IN_IGNORED != 0 {
                 // The directory is gone (or no longer watched).
                 w.by_wd.remove(&ev.wd);
+                w.dir_ino.remove(&ev.wd);
                 if w.by_path.get(&dir) == Some(&ev.wd) {
                     w.by_path.remove(&dir);
                 }
@@ -293,6 +408,9 @@ impl Watcher {
                 continue;
             }
             let path = join(&dir, name);
+            if crate::tracing() && std::env::var_os("MOSHFS_TEST_TRACE_EVENTS").is_some() {
+                log!("[trace] watch: event {:#x} {:?}", ev.mask, String::from_utf8_lossy(&path));
+            }
             if ev.mask & (libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO) != 0 {
                 // Watches below a directory moved or removed keep following
                 // it, under names that no longer hold: drop them, and say so
@@ -325,7 +443,7 @@ impl Watcher {
                 continue;
             }
             let now = stat(&path);
-            if !self.own.left_by_us(&path, now.as_ref()) {
+            if !self.own.left_by_us(&path, now.as_ref(), false) {
                 changes.push(Change::Attr(path));
             }
         }
@@ -338,7 +456,7 @@ impl Watcher {
                     continue;
                 }
                 decided = true;
-                if marks.gone.contains(&path) || !self.own.left_by_us(&path, stat(&path).as_ref()) {
+                if marks.gone.contains(&path) || !self.own.left_by_us(&path, stat(&path).as_ref(), true) {
                     ours_only = false;
                     changes.push(Change::Gone(path));
                 }
@@ -361,8 +479,12 @@ impl Watcher {
         let below: Vec<(Vec<u8>, i32)> = subtree(&w.by_path, path).map(|(p, &wd)| (p.clone(), wd)).collect();
         let any = !below.is_empty();
         for (p, wd) in below {
+            if crate::tracing() {
+                log!("[trace] watch: forget {:?} (watch {wd})", String::from_utf8_lossy(&p));
+            }
             w.by_path.remove(&p);
             w.by_wd.remove(&wd);
+            w.dir_ino.remove(&wd);
             // SAFETY: valid fd; a stale wd just fails.
             unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), wd) };
         }
@@ -533,7 +655,7 @@ mod tests {
         let before = w.seen();
         let version = |p: &str| {
             let a = crate::server::attr_of(&std::fs::symlink_metadata(root.join(p)).unwrap());
-            own.versions.lock().unwrap().insert(a.ino, a.version());
+            own.left(p.as_bytes(), a.version());
         };
         // As the server does it: busy while changing, then recorded.
         let ours = |paths: &[&str], change: &dyn Fn()| {
@@ -565,6 +687,84 @@ mod tests {
         std::fs::write(root.join("d/f"), b"theirs").unwrap();
         let got = collect(&mut rx, before, Duration::from_millis(300));
         assert_eq!(got, [Change::Attr(b"d/f".to_vec())]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_directory_moved_unseen_is_watched_again_where_it_is() {
+        let own = Arc::new(Own::default());
+        let (root, w, mut rx) = setup("moved", own);
+        // "a/b" watched, but not "a" or the top: moving "a" sends nothing.
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        assert!(w.watch(b"a/b", &root.join("a/b")));
+        std::fs::rename(root.join("a"), root.join("x")).unwrap();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        // Listed again: a different directory now, watched as such, and
+        // what was said under the name is in doubt.
+        let before = w.seen();
+        assert!(w.watch(b"a/b", &root.join("a/b")));
+        assert!(collect(&mut rx, before, Duration::from_millis(100)).contains(&Change::Gone(b"a/b".to_vec())));
+        let before = w.seen();
+        std::fs::write(root.join("a/b/new"), b"").unwrap();
+        let got = collect(&mut rx, before, Duration::from_millis(300));
+        assert!(got.contains(&Change::Gone(b"a/b/new".to_vec())), "{got:?}");
+        // And the old one, listed where it is now, is watched there.
+        assert!(w.watch(b"x/b", &root.join("x/b")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn our_change_through_one_name_isnt_sent_back_under_another() {
+        let own = Arc::new(Own::default());
+        let (root, w, mut rx) = setup("links", own.clone());
+        let version = |p: &str| crate::server::attr_of(&std::fs::symlink_metadata(root.join(p)).unwrap()).version();
+        let ours = |paths: &[&str], change: &dyn Fn()| {
+            let paths: Vec<Vec<u8>> = paths.iter().map(|p| p.as_bytes().to_vec()).collect();
+            own.begin(&paths);
+            change();
+            std::thread::sleep(Duration::from_millis(20));
+            own.end(&paths);
+        };
+        let before = w.seen();
+        // Our link, then our write through "d/f", before the watcher looks
+        // at the new name: it finds "d/link" changed since the link left it,
+        // by the write, which was ours too.
+        ours(&["d/link", "d/f"], &|| {
+            std::fs::hard_link(root.join("d/f"), root.join("d/link")).unwrap();
+            own.left(b"d/f", version("d/f"));
+            own.left(b"d/link", version("d/link"));
+            std::thread::sleep(Duration::from_millis(20)); // (a later clock tick)
+            std::fs::write(root.join("d/f"), b"ours, under both names").unwrap();
+            own.left(b"d/f", version("d/f"));
+        });
+        let got = collect(&mut rx, before, Duration::from_millis(300));
+        assert!(got.iter().all(|c| matches!(c, Change::Attrs(d, _) if d == b"d")), "{got:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn our_removal_doesnt_excuse_someone_elses_later() {
+        let own = Arc::new(Own::default());
+        let (root, w, mut rx) = setup("again", own.clone());
+        let x = root.join("d/x");
+        std::fs::write(&x, b"1").unwrap();
+        collect(&mut rx, 0, Duration::from_millis(100)); // (its creation)
+        let before = w.seen();
+        // We remove the name and make it again, quickly (one batch).
+        own.begin(&[b"d/x".to_vec()]);
+        std::fs::remove_file(&x).unwrap();
+        own.removed(b"d/x");
+        std::fs::write(&x, b"2").unwrap();
+        let a = crate::server::attr_of(&std::fs::symlink_metadata(&x).unwrap());
+        own.left(b"d/x", a.version());
+        own.end(&[b"d/x".to_vec()]);
+        let got = collect(&mut rx, before, Duration::from_millis(200));
+        assert!(!got.contains(&Change::Gone(b"d/x".to_vec())), "{got:?}");
+        // Then someone else removes it: that is news.
+        let before = w.seen();
+        std::fs::remove_file(&x).unwrap();
+        let got = collect(&mut rx, before, Duration::from_millis(200));
+        assert!(got.contains(&Change::Gone(b"d/x".to_vec())), "{got:?}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

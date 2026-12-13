@@ -120,10 +120,32 @@ impl Inodes {
                 Some((_, Some(other))) if other != ino => {
                     self.drop_name(ino, path, false);
                     self.inos.insert(key.to_vec(), other);
-                    self.names.entry(other).or_default().push(path.to_path_buf());
+                    self.names.entry(other).or_default().insert(0, path.to_path_buf());
                     return other;
                 }
-                Some((f, _)) => self.identify(ino, f),
+                // A different file from the one this inode stands for (the
+                // name was replaced, or its old number was reused for a new
+                // file), while other names share the inode: this name moves
+                // to an inode of its own rather than merging two files.
+                // (A stand-in identity, for a file linked before it reached
+                // the server, giving way to the server's number is the same
+                // file.)
+                Some((f, None))
+                    if self.files_of.get(&ino).is_some_and(|fs| fs.iter().any(|&g| g & LOCAL_INO == 0) && !fs.contains(&f))
+                        && f & LOCAL_INO == 0
+                        && self.names.get(&ino).is_some_and(|n| n.len() > 1) =>
+                {
+                    self.drop_name(ino, path, true);
+                    let fresh = self.new_ino(attr.map(|a| a.ino));
+                    self.inos.insert(key.to_vec(), fresh);
+                    self.names.entry(fresh).or_default().push(path.to_path_buf());
+                    self.identify(fresh, f);
+                    return fresh;
+                }
+                Some((f, _)) => {
+                    self.identify(ino, f);
+                    self.confirmed(ino, path);
+                }
                 None => {}
             }
             return ino;
@@ -133,11 +155,30 @@ impl Inodes {
             None => self.new_ino(attr.map(|a| a.ino)),
         };
         self.inos.insert(key.to_vec(), ino);
-        self.names.entry(ino).or_default().push(path.to_path_buf());
+        let names = self.names.entry(ino).or_default();
+        // Just confirmed (fresh attributes): first, so requests about the
+        // inode go by it. Another name, known from before, may be gone
+        // without word (moved out of a directory nobody watches).
+        if file.is_some() {
+            names.insert(0, path.to_path_buf());
+        } else {
+            names.push(path.to_path_buf());
+        }
         if let Some(f) = file {
             self.identify(ino, f);
         }
         ino
+    }
+
+    /// `path`, a name of `ino`, was just confirmed by fresh attributes:
+    /// requests about the inode go by it from now on.
+    fn confirmed(&mut self, ino: u64, path: &Path) {
+        if let Some(names) = self.names.get_mut(&ino) {
+            if let Some(i) = names.iter().position(|p| p == path).filter(|&i| i > 0) {
+                let p = names.remove(i);
+                names.insert(0, p);
+            }
+        }
     }
 
     /// A number for a new inode. It's also what `stat` shows (fuser takes
@@ -326,8 +367,9 @@ impl Lister {
     /// recorded as what the kernel was given.
     async fn build(&self, ino: u64, path: &Path) -> Result<DirListing, i32> {
         let idmap = self.idmap;
-        // (name, kind, cached node and how long the kernel may keep it, server attributes)
-        let entries: Vec<(Vec<u8>, Kind, Option<(Duration, crate::cache::Node)>, Option<Attr>)> = match &self.cached {
+        // (name, kind, cached node, whether it's fresh and how long the
+        // kernel may keep it, server attributes)
+        let entries: Vec<(Vec<u8>, Kind, Option<(bool, Duration, crate::cache::Node)>, Option<Attr>)> = match &self.cached {
             // An entry's attributes go with it only if they're fresh
             // themselves: a listing can be current (no names added or
             // removed) while a file in it was rewritten on the server.
@@ -342,8 +384,13 @@ impl Lister {
                     .map(|(name, node)| {
                         let child = crate::cached::join(&dir, &name);
                         let kind = node.attr.kind;
-                        let fresh = c.usable(&child, &node).then(|| (c.kernel_ttl(&child, &node), node));
-                        (name, kind, fresh, None)
+                        // Not fresh: still the cached attributes, but for
+                        // no time. The kernel applies even those to an inode
+                        // it holds, so a blank stand-in (owner root, size 0)
+                        // would make it refuse the owner's own utime/chmod.
+                        let fresh = c.usable(&child, &node);
+                        let valid = if fresh { c.kernel_ttl(&child, &node) } else { Duration::ZERO };
+                        (name, kind, Some((fresh, valid, node)), None)
                     })
                     .collect()
             }
@@ -362,10 +409,10 @@ impl Lister {
             let name = OsString::from_vec(name);
             // (Identity only from fresh attributes: a stale one could merge
             // two different files.)
-            let fresh = node.as_ref().map(|(_, n)| &n.attr).or(attr.as_ref());
+            let fresh = node.as_ref().filter(|(fresh, _, _)| *fresh).map(|(_, _, n)| &n.attr).or(attr.as_ref());
             let child = inodes.ino_for(&path.join(&name), fresh);
             let attr = match (&self.cached, node, attr) {
-                (Some(c), Some((valid, node)), _) => Some((to_fuse(child, &c.effective(child, &node), idmap), valid)),
+                (Some(c), Some((_, valid, node)), _) => Some((to_fuse(child, &c.effective(child, &node), idmap), valid)),
                 (_, _, Some(a)) => Some((to_fuse(child, &a, idmap), ttl())),
                 _ => None,
             };
@@ -407,6 +454,24 @@ fn fill_readdirplus(listing: &DirListing, offset: i64, mut reply: fuser::ReplyDi
     reply.ok();
 }
 
+/// Tells the kernel to forget names (see `start_forgetting`).
+#[derive(Clone)]
+struct Forgetter {
+    tx: Arc<Mutex<std::sync::mpsc::Sender<Vec<Forget>>>>,
+    inodes: Arc<Mutex<Inodes>>,
+}
+
+impl Forgetter {
+    /// The kernel had `path`, but it's gone: it must look it up again.
+    fn name(&self, path: &[u8]) {
+        let changes = KernelChanges { names: vec![path.to_vec()], ..KernelChanges::default() };
+        let forget = self.inodes.lock().unwrap().to_forget(&changes);
+        if !forget.is_empty() {
+            let _ = self.tx.lock().unwrap().send(forget);
+        }
+    }
+}
+
 /// Something the kernel must forget.
 enum Forget {
     /// A directory entry (or the record that there's none).
@@ -423,7 +488,14 @@ fn start_forgetting(notifier: Arc<std::sync::OnceLock<fuser::Notifier>>) -> std:
     let _ = std::thread::Builder::new().name("moshfs-forget".into()).spawn(move || {
         while let Ok(batch) = rx.recv() {
             let Some(n) = notifier.get() else { continue };
+            let trace = crate::tracing();
             for f in batch {
+                if trace {
+                    match &f {
+                        Forget::Name { parent, name } => say!("moshfs: [trace] kernel forgets name {name:?} in inode {parent:#x}"),
+                        Forget::Inode(ino) => say!("moshfs: [trace] kernel forgets inode {ino:#x}"),
+                    }
+                }
                 // (Errors only mean the kernel didn't have it.)
                 let _ = match f {
                     Forget::Name { parent, name } => n.inval_entry(parent, &name),
@@ -436,6 +508,30 @@ fn start_forgetting(notifier: Arc<std::sync::OnceLock<fuser::Notifier>>) -> std:
 }
 
 impl Inodes {
+    /// Names gone on the server stop standing for their inode, if it has
+    /// other names: requests about the inode use its first name, which must
+    /// be one that still exists.
+    fn drop_gone(&mut self, gone: &[Vec<u8>]) {
+        for p in gone {
+            let Some(&ino) = self.inos.get(p.as_slice()) else { continue };
+            if self.names.get(&ino).is_some_and(|n| n.len() > 1) {
+                self.inos.remove(p.as_slice());
+                self.drop_name(ino, Path::new(OsStr::from_bytes(p)), true);
+            }
+        }
+    }
+
+    /// Files linked before they reached the server have a stand-in
+    /// identity: they're also known by the server's inode number now, so a
+    /// name of theirs that's looked up again finds the same inode.
+    fn adopt(&mut self, adopted: &[(u64, u64)]) {
+        for &(stand_in, server_ino) in adopted {
+            if let Some(&ino) = self.by_file.get(&stand_in) {
+                self.identify(ino, server_ino);
+            }
+        }
+    }
+
     /// What the kernel must forget after `changes` on the server.
     fn to_forget(&self, changes: &KernelChanges) -> Vec<Forget> {
         let name_of = |path: &[u8]| -> Option<Forget> {
@@ -532,6 +628,8 @@ pub struct MoshFs {
     phase: Arc<std::sync::atomic::AtomicU8>,
     /// Per inode, the content (object, version) it was last opened with.
     kept: Arc<Mutex<HashMap<u64, (u64, Option<proto::Version>)>>>,
+    /// Tells the kernel to forget names (with the cache).
+    forgetter: Option<Forgetter>,
 }
 
 impl MoshFs {
@@ -546,11 +644,21 @@ impl MoshFs {
         notifier: Arc<std::sync::OnceLock<fuser::Notifier>>,
     ) -> Self {
         let inodes = Arc::new(Mutex::new(Inodes::new()));
-        if let Some(c) = &cached {
+        let forgetter = cached.as_ref().map(|_| Forgetter {
+            tx: Arc::new(Mutex::new(start_forgetting(notifier))),
+            inodes: inodes.clone(),
+        });
+        if let (Some(c), Some(forgetter)) = (&cached, &forgetter) {
             // Changes on the server: the kernel drops what it kept of them.
-            let (tx, inodes) = (Mutex::new(start_forgetting(notifier)), inodes.clone());
+            let (tx, inodes) = (forgetter.tx.clone(), inodes.clone());
             c.on_kernel_changes(Box::new(move |changes| {
-                let forget = inodes.lock().unwrap().to_forget(&changes);
+                let forget = {
+                    let mut inodes = inodes.lock().unwrap();
+                    inodes.adopt(&changes.adopted);
+                    let forget = inodes.to_forget(&changes);
+                    inodes.drop_gone(&changes.names);
+                    forget
+                };
                 if !forget.is_empty() {
                     let _ = tx.lock().unwrap().send(forget);
                 }
@@ -590,6 +698,7 @@ impl MoshFs {
             abort,
             phase,
             kept: Arc::new(Mutex::new(HashMap::new())),
+            forgetter,
         }
     }
 
@@ -870,7 +979,11 @@ impl Filesystem for MoshFs {
     }
 
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        let Some(path) = self.child(parent, name) else {
+        let path = self.child(parent, name);
+        if crate::tracing() {
+            say!("moshfs: [trace] lookup {name:?} in inode {parent:#x}: {path:?}");
+        }
+        let Some(path) = path else {
             return reply.error(ENOENT);
         };
         let Some(c) = self.cached.clone() else {
@@ -893,12 +1006,20 @@ impl Filesystem for MoshFs {
                 Ok(node) => {
                     let ino = inodes.lock().unwrap().entry_ino(&path, Some(&node.attr));
                     let valid = c.kernel_ttl(&bytes(&path), &node);
+                    if crate::tracing() {
+                        say!("moshfs: [trace] lookup {path:?} -> inode {ino:#x} {:?} for {valid:?}", node.attr.kind);
+                    }
                     reply.entry(&valid, &to_fuse(ino, &c.effective(ino, &node), idmap), 0);
                 }
                 // Let the kernel remember that it doesn't exist (inode 0 is
                 // a negative entry): compilers and interpreters probe many
                 // missing files. A create through the mount replaces it.
-                Err(libc::ENOENT) => reply.entry(&ttl(), &to_fuse(0, &blank_attr(Kind::File), idmap), 0),
+                Err(libc::ENOENT) => {
+                    if crate::tracing() {
+                        say!("moshfs: [trace] lookup {path:?} -> not found");
+                    }
+                    reply.entry(&ttl(), &to_fuse(0, &blank_attr(Kind::File), idmap), 0)
+                }
                 Err(errno) => reply.error(errno),
             }
         });
@@ -925,7 +1046,7 @@ impl Filesystem for MoshFs {
                 None => reply.error(ENOENT),
             };
         };
-        let idmap = self.idmap;
+        let (idmap, forgetter) = (self.idmap, self.forgetter.clone());
         self.run(async move {
             match c.stat(&bytes(&path)).await {
                 Ok(node) => {
@@ -934,7 +1055,16 @@ impl Filesystem for MoshFs {
                 }
                 Err(errno) => match fallback {
                     Some(a) => reply.attr(&ttl(), &to_fuse(ino, &a, idmap)),
-                    None => reply.error(errno),
+                    None => {
+                        // Gone on the server: the kernel must look the
+                        // name up again rather than keep it.
+                        if errno == ENOENT {
+                            if let Some(f) = &forgetter {
+                                f.name(&bytes(&path));
+                            }
+                        }
+                        reply.error(errno)
+                    }
                 },
             }
         });
@@ -1187,12 +1317,23 @@ impl Filesystem for MoshFs {
             return reply.error(ENOENT);
         };
         let (rpc, cached, handles, kept) = (self.rpc.clone(), self.cached.clone(), self.handles.clone(), self.kept.clone());
+        let forgetter = self.forgetter.clone();
         let append = flags & libc::O_APPEND != 0;
         let work = async move {
             let mut keep = false;
             let path = bytes(&path);
             let opened = match &cached {
-                Some(c) => c.open(ino, &path, flags).await,
+                Some(c) => match c.open(ino, &path, flags).await {
+                    // The kernel still had the name, but it's gone on the
+                    // server: it must look the name up again.
+                    Err(ENOENT) => {
+                        if let Some(f) = &forgetter {
+                            f.name(&path);
+                        }
+                        Err(ENOENT)
+                    }
+                    other => other,
+                },
                 None => match rpc.call(P::Open { path: path.clone(), flags }).await {
                     Ok(Response::Opened { fh }) => Ok(Opened::Direct(fh)),
                     Ok(_) => Err(EIO),
@@ -1443,6 +1584,9 @@ impl Filesystem for MoshFs {
             Handle::Cached { obj, .. } => {
                 // Queues the upload (if the content changed); never waits.
                 let path = self.path(ino).map(|p| bytes(&p));
+                if crate::tracing() {
+                    say!("moshfs: [trace] release inode {ino:#x} as {:?}", path.as_deref().map(String::from_utf8_lossy));
+                }
                 self.cached.as_ref().expect("cached handle").release(ino, obj, path.as_deref());
                 reply.ok();
             }
@@ -1461,7 +1605,7 @@ impl Filesystem for MoshFs {
     /// so far, including to files still open, and wait until the server has
     /// them all.
     fn fsyncdir(&mut self, _req: &Request<'_>, _ino: u64, _fh: u64, _datasync: bool, reply: ReplyEmpty) {
-        if std::env::var_os("MOSHFS_TEST_TRACE").is_some() {
+        if crate::tracing() {
             say!("moshfs: [trace] {:.3} fsyncdir", crate::cache::now_ms() as f64 / 1000.0);
         }
         let Some(c) = self.cached.clone() else {
@@ -1656,6 +1800,48 @@ mod tests {
         assert_eq!(wire(&t, dir_b).as_deref(), Some("a"));
         assert_eq!(wire(&t, a).as_deref(), Some("b/f"));
         assert_eq!(wire(&t, b).as_deref(), Some("a/g"));
+    }
+
+    #[test]
+    fn a_name_found_to_be_another_file_leaves_the_shared_inode() {
+        let mut t = Inodes::new();
+        let file = |ino: u64| Attr { ino, nlink: 2, ..blank_attr(Kind::File) };
+        let a = t.ino_for(Path::new("a"), Some(&file(10)));
+        let b = t.ino_for(Path::new("b"), Some(&file(10)));
+        assert_eq!(a, b);
+        // "b" turns out to be another file now.
+        let b2 = t.ino_for(Path::new("b"), Some(&file(20)));
+        assert_ne!(b2, a);
+        assert_eq!(t.ino_for(Path::new("a"), Some(&file(10))), a);
+        assert_eq!(t.path(a), Some(PathBuf::from("a")));
+    }
+
+    #[test]
+    fn requests_go_by_the_name_confirmed_last() {
+        let mut t = Inodes::new();
+        let file = Attr { ino: 10, nlink: 1, ..blank_attr(Kind::File) };
+        // Known as "old"; renamed to "new" behind our back (no word of it).
+        let ino = t.ino_for(Path::new("old"), Some(&file));
+        assert_eq!(t.ino_for(Path::new("new"), Some(&file)), ino);
+        assert_eq!(t.path(ino), Some(PathBuf::from("new")));
+        // Seen again under the old name: that one is first again.
+        t.ino_for(Path::new("old"), Some(&file));
+        assert_eq!(t.path(ino), Some(PathBuf::from("old")));
+    }
+
+    #[test]
+    fn a_name_of_a_file_linked_before_upload_comes_back_to_its_inode() {
+        let mut t = Inodes::new();
+        let stand_in = crate::cache::LOCAL_INO | 5;
+        // Made, then linked, before the server had it: a stand-in identity.
+        let ino = t.ino_for(Path::new("a"), None);
+        t.add_name(ino, Path::new("b"));
+        t.identify(ino, stand_in);
+        // The server's number arrives; then "a" is said to have changed,
+        // and is looked up again with the server's attributes.
+        t.adopt(&[(stand_in, 900)]);
+        t.drop_gone(&[b"a".to_vec()]);
+        assert_eq!(t.ino_for(Path::new("a"), Some(&file(900))), ino, "the same file: the same inode");
     }
 
     #[test]

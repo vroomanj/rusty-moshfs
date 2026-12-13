@@ -16,6 +16,13 @@ macro_rules! say {
     }};
 }
 
+/// Whether the test-only trace (MOSHFS_TEST_TRACE) is on: read once, as
+/// it's checked on every request and lookup.
+fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MOSHFS_TEST_TRACE").is_some())
+}
+
 mod cache;
 mod cached;
 mod client;

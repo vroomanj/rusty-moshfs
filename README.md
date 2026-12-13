@@ -176,7 +176,9 @@ On a LAN (3.7 ms) the first two went from 1.06 s and 1.27 s to 0.02-0.04 s.
   changed from other machines, out of inotify's sight. inotify also misses
   writes through shared memory maps, and changes made through another name
   of a hard-linked file in an unwatched directory, so everything trusted is
-  rechecked every 10 minutes anyway.
+  rechecked every 10 minutes anyway. (A change noticed through one name of a
+  hard-linked file makes the client check its other names too: the kernel
+  reports it only for the name it was made through.)
 - Each watched directory takes one inotify watch on the server. The limit
   is per user (`fs.inotify.max_user_watches`): often 8,192 on older
   systems, much more on newer ones. Past it, further directories are just
@@ -354,13 +356,24 @@ and Linux 5.2 or newer (FUSE protocol 7.31).
     scripts/soak.py [--seed N]  # random operations on the mount and on a
                                 # local reference folder, which must agree;
                                 # with dropped replies (--drop N), the server
-                                # frozen, remounts, kill -9, and changes made
-                                # on the server. A seed replays a failure.
+                                # frozen, remounts, kill -9, changes made on
+                                # the server, and "someone else" changing the
+                                # folders the client works in while its own
+                                # changes are on their way (to names it hasn't
+                                # touched since its last sync, nor through a
+                                # symlink; the mount must show them within
+                                # 15 s, typically 0.01 s).
+                                # --fault NAME uses one fault every round. A
+                                # seed replays a failure; SOAK_PAUSE=SECS keeps
+                                # the mount up after a mismatch to look at it.
 
 Test-only environment variables: `MOSHFS_TEST_DROP_REPLY_EVERY=N` (server:
 drop every Nth reply to a state-changing request), `MOSHFS_TEST_LATENCY_MS`
 (client: delay every request), `MOSHFS_TEST_TRACE` (log every request, on
-the client and, with `--local`, on the server).
+the client and, with `--local`, on the server; with it,
+`MOSHFS_TEST_TRACE_EVENTS` also logs each inotify event the server's
+watcher reads). `SOAK_DEBUG=1` adds inode numbers and data to the soak
+test's history.
 
 In the second mode, every operation must still happen exactly once. A run
 with the reply cache disabled fails it: of 200 appends, 68 were written
@@ -396,9 +409,7 @@ client; default one day).
   kept, but not the names themselves (dropping all at once made the kernel
   look everything up again, and names went missing in that churn while
   changes were being made). A name removed on the server meanwhile then
-  fails at its next attribute check instead. The single invalidations
-  notices bring are tested by `scripts/soak.py` only for changes in folders
-  the client reads, not for changes by others in a folder it is changing.
+  fails at its next attribute check instead.
 - A file made through the mount shows an inode number of the client's own
   until the next remount, then the server's.
 - Writing to a large file you haven't read downloads it first (see above).

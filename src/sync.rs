@@ -138,6 +138,8 @@ struct PendingFiles {
     by_op: HashMap<u64, Vec<u64>>,
     /// Stand-in identity -> the server inode number it turned out to be.
     aliases: HashMap<u64, u64>,
+    /// The same, not yet taken by `take_adopted`.
+    adopted: Vec<(u64, u64)>,
 }
 
 impl PendingFiles {
@@ -433,6 +435,12 @@ impl Uploader {
 
     /// Whether any queued change concerns `path` (so the cache is ahead of
     /// the server for it), or a change to names concerns a directory above.
+    /// Stand-in identities that turned out to be server inode numbers
+    /// since the last call: (stand-in, server inode number).
+    pub fn take_adopted(&self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut self.pending_files.lock().unwrap().adopted)
+    }
+
     pub fn is_pending(&self, path: &[u8]) -> bool {
         if self.pending.lock().unwrap().contains_key(path) {
             return true;
@@ -1033,7 +1041,7 @@ impl Uploader {
                 None => {
                     self.note_version(*node, attr.version());
                     self.adopt_server_ino(tx, *node, path, attr.ino);
-                    self.update_other_links(tx, *node, path, attr, Some(*object), true, newer);
+                    self.update_other_links(tx, *node, path, attr, Some(*object), newer);
                     self.update_node(tx, *node, path, |n| {
                         n.version = Some(attr.version());
                         n.fetched_at = now_ms();
@@ -1182,6 +1190,7 @@ impl Uploader {
                 // (A leaf lock: never held while taking another.)
                 let mut pf = self.pending_files.lock().unwrap();
                 pf.aliases.insert(stand_in, server_ino);
+                pf.adopted.push((stand_in, server_ino));
                 if let Some(n) = pf.counts.remove(&stand_in) {
                     *pf.counts.entry(server_ino).or_insert(0) += n;
                 }
@@ -1192,25 +1201,20 @@ impl Uploader {
     /// Other names of the same file (hard links) changed too: their link
     /// count, times, and maybe content. `uploaded`: the content just
     /// uploaded, which names sharing it now have on the server too.
-    /// `content_changed`: the change was to the content (an upload or a
-    /// truncation), not only to attributes or names.
-    #[allow(clippy::too_many_arguments)]
-    fn update_other_links(
-        &self,
-        tx: &Tx<'_>,
-        nid: u64,
-        path: &[u8],
-        attr: &proto::Attr,
-        uploaded: Option<u64>,
-        content_changed: bool,
-        newer: bool,
-    ) {
+    fn update_other_links(&self, tx: &Tx<'_>, nid: u64, path: &[u8], attr: &proto::Attr, uploaded: Option<u64>, newer: bool) {
+        let this = if nid != 0 { nid } else { tx.get(path).map_or(0, |n| n.nid) };
+        // Every name holding exactly the content just uploaded is in step
+        // with the server now, whatever it knows of it yet (a name linked
+        // while the upload was on its way has a stand-in inode number, and
+        // the server may not have the link yet).
+        if let Some(object) = uploaded {
+            tx.update_by_object(object, this, |n| n.dirty = false);
+        }
         // (Anything but a directory can have several names: symlinks,
         // devices and FIFOs too.)
         if attr.kind == Kind::Dir || attr.nlink < 2 {
             return;
         }
-        let this = if nid != 0 { nid } else { tx.get(path).map_or(0, |n| n.nid) };
         // The cached content this name has, which names sharing it have too
         // (so any change made to it here is theirs already).
         let shared = tx.get_by_nid(this).and_then(|(_, n)| n.object);
@@ -1220,15 +1224,14 @@ impl Uploader {
             } else if n.dirty {
                 n.version = Some(attr.version());
                 return;
-            } else if content_changed
-                && !(n.object.is_some() && n.object == shared)
+            } else if !(n.object.is_some() && n.object == shared)
                 && !n.version.is_some_and(|v| v.same_content(&attr.version()))
             {
-                // Written through the other name, into content this one
-                // doesn't share: refetch. (Not after a change of times,
-                // permissions or names: a new mtime from `touch` isn't new
-                // content, and dropping it would leave this name uncached,
-                // unreadable offline.)
+                // The server's content may not be the one this name has
+                // cached, separately: refetch. (Names sharing the changed
+                // copy keep it, whatever changed: a new mtime from `touch`
+                // isn't new content, and dropping it would leave the file
+                // uncached, unreadable offline.)
                 n.object = None;
             }
             n.version = Some(attr.version());
@@ -1294,8 +1297,7 @@ impl Uploader {
             let path = op.paths().last().cloned().unwrap_or_default();
             self.adopt_server_ino(tx, node, &path, a.ino);
             if !matches!(request, Request::Rename { .. }) {
-                let truncated = matches!(request, Request::SetAttr { size: Some(_), .. });
-                self.update_other_links(tx, node, &path, a, None, truncated, newer);
+                self.update_other_links(tx, node, &path, a, None, newer);
             }
         }
         // Server attributes for a node, keeping what's newer locally.

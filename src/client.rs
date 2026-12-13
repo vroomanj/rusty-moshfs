@@ -522,7 +522,7 @@ impl Rpc {
             let (conn, id) = self.connection(deadline, order.is_some()).await?;
             call.ack_below = self.seqs.ack_below();
             let bytes = proto::to_wire(&call).expect("request exceeds MAX_MESSAGE");
-            if std::env::var_os("MOSHFS_TEST_TRACE").is_some() {
+            if crate::tracing() {
                 let name = format!("{:?}", call.request);
                 let name: String = name.chars().take_while(|c| c.is_alphanumeric()).collect();
                 let path = match &call.request {

@@ -108,6 +108,15 @@ impl Trust {
         }
     }
 
+    /// Stop vouching for these paths' attributes (other names of a file that
+    /// changed, which notices don't name).
+    pub fn distrust(&self, paths: &[Vec<u8>]) {
+        let mut inner = self.inner.lock().unwrap();
+        for p in paths {
+            inner.attrs.remove(p);
+        }
+    }
+
     /// A change on the notice stream; returns what the cache must check again.
     pub fn notice(&self, event: NoticeEvent) -> Invalidate {
         let mut inner = self.inner.lock().unwrap();

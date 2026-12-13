@@ -560,7 +560,7 @@ impl State {
     fn handle(&self, request: Request) -> Reply {
         // Before looking at anything: changes from here on are numbered higher.
         let seen = self.watcher.as_ref().map_or(0, |w| w.seen());
-        let trace = std::env::var_os("MOSHFS_TEST_TRACE").is_some().then(|| match &request {
+        let trace = crate::tracing().then(|| match &request {
             Request::Commit { path, len, base, patch, .. } => format!(
                 "Commit {} len={len} base={} patch={}",
                 String::from_utf8_lossy(path),
@@ -590,6 +590,12 @@ impl State {
             Request::Rename { from, flags, .. } if flags & libc::RENAME_EXCHANGE == 0 => vec![from.clone()],
             _ => Vec::new(),
         };
+        // A link changes its source too (link count, ctime): the same inode,
+        // so it's left as the attributes returned say.
+        let linked_from = match &request {
+            Request::Link { from, .. } => Some(from.clone()),
+            _ => None,
+        };
         self.own.begin(&touched);
         MADE_WATCHED.set(false);
         let response = match self.dispatch(request) {
@@ -601,12 +607,21 @@ impl State {
             // (A conflict left the server's file as someone else made it.)
             Response::Attr(a) | Response::Committed { attr: a, conflict: None, .. } if changes && a.ino != 0 => {
                 self.own.versions.lock().unwrap().insert(a.ino, a.version());
+                // The path the attributes are of: where the item is now.
+                if let Some(target) = touched.last() {
+                    self.own.left(target, a.version());
+                }
+                if let Some(from) = &linked_from {
+                    self.own.left(from, a.version());
+                }
             }
             _ => {}
         }
         if !matches!(response, Response::Err(_)) {
             for p in &removes {
-                self.own.removed(p);
+                if self.watcher.as_ref().is_some_and(|w| w.is_watched(parent_of(p))) {
+                    self.own.removed(p);
+                }
             }
             // Their directories changed too (times, size): as we left them.
             // (Anyone else's change there is reported for what it changed.)
@@ -616,6 +631,7 @@ impl State {
                 if let Ok(m) = self.resolve(dir).and_then(fs::symlink_metadata) {
                     let a = attr_of(&m);
                     self.own.versions.lock().unwrap().insert(a.ino, a.version());
+                    self.own.left(dir, a.version());
                 }
             }
         }
@@ -910,6 +926,9 @@ impl State {
                     source.write_to(&file)?;
                     set_times(&copy, Some(&file), None, Some(SetTime::At(mtime.0, mtime.1)))?;
                     log!("{}: changed on the server since the client's edit; client's version saved as {}", path.display(), copy.display());
+                    if crate::tracing() {
+                        log!("[trace] conflict: base {:?}, server has {:?}", base, current.as_ref().map(|m| attr_of(m).version()));
+                    }
                     let rel = copy.strip_prefix(&self.root).unwrap_or(&copy).as_os_str().as_bytes().to_vec();
                     let attr = attr_of(&fs::symlink_metadata(path)?);
                     return Ok(Response::Committed { attr, conflict: Some(rel), unchanged: false });

@@ -934,6 +934,28 @@ impl Cache {
         self.write(|tx| tx.update_file(path, f))
     }
 
+    /// The other cached names of the file at `path` (hard links: the same
+    /// server inode), with their nodes. None for a directory.
+    pub fn other_names(&self, path: &[u8]) -> Vec<(Vec<u8>, Node)> {
+        let mem = self.mem();
+        let Some(node) = mem.nodes.get(path).filter(|n| n.attr.kind != Kind::Dir && n.attr.ino != 0) else {
+            return Vec::new();
+        };
+        let Some(nids) = mem.by_ino.get(&node.attr.ino).filter(|nids| nids.len() > 1) else { return Vec::new() };
+        nids.iter()
+            .filter(|&&nid| nid != node.nid)
+            .filter_map(|nid| mem.by_nid.get(nid))
+            .filter_map(|p| mem.nodes.get(p).map(|n| (p.clone(), n.clone())))
+            .collect()
+    }
+
+    /// A name holding content `object` (hard links share it), if any.
+    pub fn name_of_object(&self, object: u64) -> Option<Vec<u8>> {
+        let mem = self.mem();
+        let nids = mem.by_object.get(&object)?;
+        nids.iter().filter_map(|nid| mem.by_nid.get(nid)).min().cloned()
+    }
+
     /// The cached children of `path`: (name, node), by name.
     pub fn children(&self, path: &[u8]) -> Vec<(Vec<u8>, Node)> {
         let mem = self.mem();
@@ -1332,6 +1354,21 @@ impl Tx<'_> {
         let paths: Vec<Vec<u8>> = mem
             .by_ino
             .get(&ino)
+            .map(|nids| nids.iter().filter(|&&n| n != except).filter_map(|n| mem.by_nid.get(n).cloned()).collect())
+            .unwrap_or_default();
+        let mut unlink = self.unlink.borrow_mut();
+        for path in paths {
+            mem.update(&path, &f, &mut unlink);
+        }
+    }
+
+    /// Read-modify-write every node holding `object` (names of one file
+    /// sharing its cached content), but the one with nid `except`.
+    pub fn update_by_object(&self, object: u64, except: u64, f: impl Fn(&mut Node)) {
+        let mut mem = self.mem.borrow_mut();
+        let paths: Vec<Vec<u8>> = mem
+            .by_object
+            .get(&object)
             .map(|nids| nids.iter().filter(|&&n| n != except).filter_map(|n| mem.by_nid.get(n).cloned()).collect())
             .unwrap_or_default();
         let mut unlink = self.unlink.borrow_mut();
