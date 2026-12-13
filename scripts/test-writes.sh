@@ -36,7 +36,7 @@ check() {
 settle() { sync "$M"; }
 
 # shellcheck disable=SC2086  # MOUNT_ARGS is meant to split, e.g. "--no-cache"
-MOSHFS_TEST_DROP_REPLY_EVERY=$DROP "$BIN" mount --local --server-idle-exit 30 \
+MOSHFS_TEST_DROP_REPLY_EVERY=$DROP "$BIN" --local --server-idle-exit 30 \
     --cache-dir "$W/cache" --server-log "$W/server.log" ${MOUNT_ARGS:-} "$E" "$M" >"$W/client.log" 2>&1 &
 CLIENT=$!
 for _ in $(seq 50); do findmnt "$M" >/dev/null && break; sleep 0.2; done

@@ -183,13 +183,13 @@ impl Inner {
                 self.attrs.remove(path);
                 out.nodes.push(path.clone());
             }
-            Change::Attrs(dir, attr) => {
-                if self.covered(dir, true, seq) {
-                    self.attrs.insert(dir.clone(), Instant::now());
+            Change::Attrs(path, attr) => {
+                if self.covered(path, attr.kind == crate::proto::Kind::Dir, seq) {
+                    self.attrs.insert(path.clone(), Instant::now());
                 } else {
-                    self.attrs.remove(dir);
+                    self.attrs.remove(path);
                 }
-                out.attrs.push((dir.clone(), attr.clone()));
+                out.attrs.push((path.clone(), attr.clone()));
             }
             Change::Gone(path) => {
                 for map in [&mut self.attrs, &mut self.listings] {
@@ -254,6 +254,20 @@ mod tests {
         assert!(t.listing_current(b"d"));
         batch(&t, 7, vec![Change::Entries(v("d")), Change::Gone(v("d/g"))]);
         assert!(!t.listing_current(b"d"));
+    }
+
+    #[test]
+    fn a_files_attributes_from_our_own_change_are_trusted_under_a_watched_directory() {
+        let t = started();
+        t.listed(b"d", AT5, true, false, &[(v("d/f"), false)]);
+        batch(&t, 6, vec![Change::Attr(v("d/f"))]);
+        assert!(!t.attrs_current(b"d/f"));
+        // Our unlink of another name of "d/f": its new attributes, as ours.
+        let attr = crate::proto::Attr { nlink: 1, ..crate::server::attr_of(&std::fs::metadata("/").unwrap()) };
+        let attr = crate::proto::Attr { kind: crate::proto::Kind::File, ..attr };
+        let inv = batch(&t, 7, vec![Change::Attrs(v("d/f"), attr.clone())]);
+        assert_eq!(inv.attrs, [(v("d/f"), attr)]);
+        assert!(t.attrs_current(b"d/f"), "covered by the watch on d");
     }
 
     #[test]

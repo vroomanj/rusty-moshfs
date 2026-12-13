@@ -6,7 +6,7 @@
 #   LATENCY=50 scripts/bench.sh           # cache, 50 ms per request
 #   LATENCY=50 scripts/bench.sh --no-cache
 #
-# Extra arguments are passed to `moshfs mount`. Set BIN to test another
+# Extra arguments are passed to `moshfs`. Set BIN to test another
 # build (default: target/release/moshfs).
 
 set -u
@@ -22,7 +22,7 @@ mkdir -p "$E/existing" "$M"
 for i in $(seq 200); do echo "file $i" >"$E/existing/f$i"; done
 head -c 50000000 /dev/urandom >"$E/big.bin"
 
-MOSHFS_TEST_LATENCY_MS=${LATENCY:-0} "$BIN" mount --local --cache-dir "$W/cache" --server-idle-exit 30 \
+MOSHFS_TEST_LATENCY_MS=${LATENCY:-0} "$BIN" --local --cache-dir "$W/cache" --server-idle-exit 30 \
     "$@" "$E" "$M" >"$W/log" 2>&1 &
 CLIENT=$!
 for _ in $(seq 50); do findmnt "$M" >/dev/null && break; sleep 0.2; done

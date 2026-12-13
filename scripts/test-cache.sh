@@ -31,7 +31,7 @@ check() {
 mount_fs() {
     local name=$1
     shift
-    "$BIN" mount --local --server-idle-exit 60 --cache-dir "$W/cache-$name" \
+    "$BIN" --local --server-idle-exit 60 --cache-dir "$W/cache-$name" \
         --server-log "$W/server-$name.log" "$@" "$E" "$M" >>"$W/$name.log" 2>&1 &
     CLIENT=$!
     for _ in $(seq 50); do findmnt "$M" >/dev/null && break; sleep 0.2; done
@@ -298,7 +298,7 @@ unmount_fs
 # --- 10. a log that can't be written doesn't take the mount down -----------
 echo "== unwritable log"
 echo v1 >"$E/nolog.txt"
-"$BIN" mount --local --server-idle-exit 60 --cache-dir "$W/cache-nolog" \
+"$BIN" --local --server-idle-exit 60 --cache-dir "$W/cache-nolog" \
     --server-log "$W/server-nolog.log" "$E" "$M" 2>/dev/full >/dev/null &
 CLIENT=$!
 for _ in $(seq 50); do findmnt "$M" >/dev/null && break; sleep 0.2; done
@@ -403,14 +403,14 @@ unset SSH_CONNECTION
 check "an unreachable advertised address falls back to the host name" findmnt "$M"
 unmount_fs
 # `exec`, so $! is moshfs itself, not a wrapper subshell.
-(cd "$W" && exec "$BIN" mount --local --server-idle-exit 60 --cache-dir "$W/cache-rel" --server-log rel.log \
+(cd "$W" && exec "$BIN" --local --server-idle-exit 60 --cache-dir "$W/cache-rel" --server-log rel.log \
     "$E" "$M" >"$W/rel.log.client" 2>&1) &
 CLIENT=$!
 for _ in $(seq 50); do findmnt "$M" >/dev/null && break; sleep 0.2; done
 check "a relative --server-log path is where it was given" [ -s "$W/rel.log" ]
 check "  ...and readable by its owner only" [ "$(stat -c %a "$W/rel.log")" = 600 ]
 unmount_fs
-"$BIN" mount --local --server-idle-exit 600 --cache-dir "$W/cache-fail" --server-log "$W/server-fail.log" "$E" /sys \
+"$BIN" --local --server-idle-exit 600 --cache-dir "$W/cache-fail" --server-log "$W/server-fail.log" "$E" /sys \
     >"$W/fail.log" 2>&1
 sleep 2
 check "a mount that fails says so" grep -q "mount failed" "$W/fail.log"
@@ -418,7 +418,7 @@ check "  ...and its server doesn't linger" bash -c "! pgrep -f '[m]oshfs server 
 
 # --- 14. connections, signals, hard links ----------------------------------
 echo "== Ctrl-C while starting"
-"$BIN" mount --local --server-idle-exit 600 --cache-dir "$W/cache-early" --server-log "$W/server-early.log" \
+"$BIN" --local --server-idle-exit 600 --cache-dir "$W/cache-early" --server-log "$W/server-early.log" \
     "$E" "$M" >"$W/early.log" 2>&1 &
 CLIENT=$!
 sleep 0.05
@@ -504,6 +504,29 @@ thaw
 sync "$M"
 check "  ...and the server has one file under both names" [ "$(stat -c '%i %h' "$E/hl-c")" = "$(stat -c '%i %h' "$E/hl-d")" -a "$(cat "$E/hl-d")" = "$(printf 'offline\nmore')" ]
 check "  ...and the rest of the server's copy is right" [ "$(cat "$E/hl-a")" = "$(printf 'one\ntwo\nthree')" -a ! -e "$E/hl-b" ]
+# As git stores an object: write a temporary file, link it under its real
+# name, remove the temporary one, read it back. Done quickly, the upload of
+# the content often lands between the link and the read.
+bad=$(python3 -I - "$M" <<'PY'
+import os, sys
+bad = 0
+for i in range(300):
+    # (In new directories, as git's objects/xx/ are.)
+    d = os.path.join(sys.argv[1], "objects", "%02d" % (i % 7))
+    os.makedirs(d, exist_ok=True)
+    tmp, final = os.path.join(d, "obj-tmp"), os.path.join(d, f"obj-{i}")
+    data = b"object %d with some content" % i
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o444)
+    os.write(fd, data)
+    os.close(fd)
+    os.link(tmp, final)
+    os.unlink(tmp)
+    with open(final, "rb") as f:
+        bad += os.stat(final).st_size != len(data) or f.read() != data
+print(bad)
+PY
+)
+check "  ...a file linked under its real name as its upload lands reads whole (300 times; ${bad:-?} not)" [ "$bad" = 0 ]
 # A new mtime set through one name isn't new content: the other names keep
 # their cached copy. (Renamed while the touch was queued, the other name is
 # the one the kernel opens the file by, so it must still read offline.)
@@ -526,7 +549,7 @@ echo x >"$E/ino-file"
 # numbers as some outside it: a nested moshfs mount of one of its folders.
 mkdir -p "$E/xdev-real" "$E/xdev-mnt"
 echo y >"$E/xdev-real/f"
-"$BIN" mount --local --cache-dir "$W/cache-xdev" "$E/xdev-real" "$E/xdev-mnt" >"$W/xdev.log" 2>&1 &
+"$BIN" --local --cache-dir "$W/cache-xdev" "$E/xdev-real" "$E/xdev-mnt" >"$W/xdev.log" 2>&1 &
 XDEV=$!
 for _ in $(seq 50); do findmnt "$E/xdev-mnt" >/dev/null && break; sleep 0.2; done
 mount_fs inos
@@ -570,7 +593,7 @@ port=$(grep -o 'UDP 127.0.0.1:[0-9]*' "$W/gone.log" | cut -d: -f2)
 first=$CLIENT
 kill -9 "$SERVER" # the session's server is gone...
 M2=$W/mnt2 && mkdir -p "$M2"
-"$BIN" mount --local --server-idle-exit 60 --cache-dir "$W/cache-other" "$E" "$M2" >"$W/other.log" 2>&1 &
+"$BIN" --local --server-idle-exit 60 --cache-dir "$W/cache-other" "$E" "$M2" >"$W/other.log" 2>&1 &
 other=$!
 for _ in $(seq 50); do findmnt "$M2" >/dev/null && break; sleep 0.2; done
 check "(another server took the same port)" grep -q "UDP 127.0.0.1:$port" "$W/other.log"

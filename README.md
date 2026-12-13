@@ -9,7 +9,7 @@ secret session token instead of by the client's IP address.
 
 ## How it works
 
-1. `moshfs mount host:path ~/mnt` runs `ssh host moshfs server path`.
+1. `moshfs host:path ~/mnt` runs `ssh host moshfs server path`.
 2. The server binds a UDP port (60001–60999), generates a fresh Ed25519
    certificate and a random 256-bit session token, prints
    `MOSHFS CONNECT <ip> <port> <cert-sha256> <token>`, and runs in the
@@ -386,14 +386,14 @@ Install the same `moshfs` binary on both machines (on the server, somewhere
 in `$PATH`, or pass `--remote-command /path/to/moshfs`). Open UDP
 60001–60999 in the server's firewall.
 
-    moshfs mount user@host:projects ~/mnt     # path is relative to remote $HOME
-    moshfs mount --ssh "ssh -p 2222" host: ~/mnt
+    moshfs user@host:projects ~/mnt     # path is relative to remote $HOME
+    moshfs --ssh "ssh -p 2222" host: ~/mnt
     # Ctrl-C (or SIGTERM) unmounts; the server exits too.
 
 Local testing, without SSH:
 
-    moshfs mount --local /some/dir ~/mnt
-    moshfs mount --local --rebind-every 2 /some/dir ~/mnt   # simulate roaming
+    moshfs --local /some/dir ~/mnt
+    moshfs --local --rebind-every 2 /some/dir ~/mnt   # simulate roaming
 
 Other options: `--read-only`, `--no-cache`, `--cache-dir`, `--cache-size`,
 `--max-cached-file`, `--on-conflict`, `--attr-timeout`, `--max-inflight`,

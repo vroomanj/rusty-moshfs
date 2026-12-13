@@ -596,6 +596,20 @@ impl State {
             Request::Link { from, .. } => Some(from.clone()),
             _ => None,
         };
+        // A file losing one of its names (unlinked, or replaced by a rename)
+        // changes under the others (link count, ctime): those we know of are
+        // held back meanwhile and recorded after, as left by us.
+        let losing = match &request {
+            Request::Unlink { path, .. } => Some(path),
+            Request::Rename { to, .. } => Some(to),
+            _ => None,
+        }
+        .and_then(|p| self.resolve(p).ok())
+        .and_then(|p| fs::symlink_metadata(p).ok())
+        .filter(|m| !m.is_dir() && m.nlink() > 1)
+        .map(|m| m.ino());
+        let other_names = losing.map(|ino| self.own.names_of(ino)).unwrap_or_default();
+        self.own.begin(&other_names);
         self.own.begin(&touched);
         MADE_WATCHED.set(false);
         let response = match self.dispatch(request) {
@@ -616,6 +630,27 @@ impl State {
                 }
             }
             _ => {}
+        }
+        // Its new attributes go to the client as its own change: it may not
+        // know them all (its names of the file can be apart in its cache).
+        let mut left_names = Vec::new();
+        if let (Some(ino), false) = (losing, matches!(response, Response::Err(_))) {
+            for name in &other_names {
+                if let Ok(m) = self.resolve(name).and_then(fs::symlink_metadata) {
+                    if m.ino() == ino {
+                        let a = attr_of(&m);
+                        self.own.versions.lock().unwrap().insert(ino, a.version());
+                        self.own.left(name, a.version());
+                        if self.watcher.as_ref().is_some_and(|w| w.is_watched(parent_of(name))) {
+                            left_names.push(crate::proto::Change::Attrs(name.clone(), a));
+                        }
+                    }
+                }
+            }
+        }
+        self.own.end(&other_names);
+        if let (false, Some(w)) = (left_names.is_empty(), &self.watcher) {
+            w.tell(left_names);
         }
         if !matches!(response, Response::Err(_)) {
             for p in &removes {

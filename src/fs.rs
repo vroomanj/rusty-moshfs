@@ -478,6 +478,8 @@ enum Forget {
     Name { parent: u64, name: OsString },
     /// An inode's attributes and cached pages.
     Inode(u64),
+    /// An inode's attributes only.
+    Attrs(u64),
 }
 
 /// Tell the kernel what to forget, on a thread of its own: forgetting an
@@ -494,12 +496,15 @@ fn start_forgetting(notifier: Arc<std::sync::OnceLock<fuser::Notifier>>) -> std:
                     match &f {
                         Forget::Name { parent, name } => say!("moshfs: [trace] kernel forgets name {name:?} in inode {parent:#x}"),
                         Forget::Inode(ino) => say!("moshfs: [trace] kernel forgets inode {ino:#x}"),
+                        Forget::Attrs(ino) => say!("moshfs: [trace] kernel forgets attributes of inode {ino:#x}"),
                     }
                 }
                 // (Errors only mean the kernel didn't have it.)
                 let _ = match f {
                     Forget::Name { parent, name } => n.inval_entry(parent, &name),
                     Forget::Inode(ino) => n.inval_inode(ino, 0, 0),
+                    // (A negative offset: the attributes, not the pages.)
+                    Forget::Attrs(ino) => n.inval_inode(ino, -1, 0),
                 };
             }
         }
@@ -557,6 +562,7 @@ impl Inodes {
         }
         let mut out: Vec<Forget> = changes.names.iter().filter_map(|p| name_of(p)).collect();
         out.extend(changes.inodes.iter().filter_map(|p| self.inos.get(p.as_slice())).map(|&ino| Forget::Inode(ino)));
+        out.extend(changes.attrs.iter().filter_map(|p| self.inos.get(p.as_slice())).map(|&ino| Forget::Attrs(ino)));
         out
     }
 }

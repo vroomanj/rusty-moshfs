@@ -199,6 +199,8 @@ pub struct Cached {
 pub struct KernelChanges {
     pub names: Vec<Vec<u8>>,
     pub inodes: Vec<Vec<u8>>,
+    /// Paths whose attributes (only) changed.
+    pub attrs: Vec<Vec<u8>>,
     pub all: bool,
     /// Files linked before they reached the server: (stand-in identity,
     /// the server inode number it turned out to be).
@@ -296,7 +298,7 @@ impl Cached {
     }
 
     fn tell_kernel(&self, changes: KernelChanges) {
-        if changes.all || !changes.names.is_empty() || !changes.inodes.is_empty() || !changes.adopted.is_empty() {
+        if changes.all || !changes.names.is_empty() || !changes.inodes.is_empty() || !changes.attrs.is_empty() || !changes.adopted.is_empty() {
             if let Some(f) = self.kernel.get() {
                 f(changes);
             }
@@ -347,8 +349,15 @@ impl Cached {
                             k.inodes.push(p.clone());
                             k.inodes.extend(self.cache.other_names(p).into_iter().map(|(o, _)| o));
                         }
-                        // Ours: the kernel saw the change being made.
-                        crate::proto::Change::Attrs(..) => {}
+                        // Ours: the kernel saw the change being made. (To
+                        // a directory, or to a file through another of its
+                        // names, which may be another inode to the kernel:
+                        // its attributes are fetched again.)
+                        crate::proto::Change::Attrs(p, a) => {
+                            if a.kind != Kind::Dir {
+                                k.attrs.push(p.clone());
+                            }
+                        }
                         crate::proto::Change::All => k.all = true,
                     }
                 }

@@ -128,6 +128,12 @@ impl Own {
         }
     }
 
+    /// The paths our own changes left inode `ino` at (its names, as far as
+    /// we know).
+    pub fn names_of(&self, ino: u64) -> Vec<Vec<u8>> {
+        self.left.lock().unwrap().names.get(&ino).cloned().unwrap_or_default()
+    }
+
     /// Our own request removed `path` (call only if its directory is
     /// watched: the record is used up when the watcher sees it go).
     pub fn removed(&self, path: &[u8]) {
@@ -144,10 +150,10 @@ impl Own {
 
     /// Whether what is at `path` now (`now`: its attributes, None if
     /// nothing) is just what our own last change left there. `named`: the
-    /// question is about the name (it was added, removed or replaced), so a
-    /// record of our removing it is used up either way: if something is
-    /// there now, that removal isn't the last word, and must not later
-    /// excuse someone else's removal of the name.
+    /// question is about the name (it was added, removed or replaced): if
+    /// something is there now, a record of our removing it isn't the last
+    /// word, and is dropped, so it can't excuse someone else's removal of
+    /// the name later.
     fn left_by_us(&self, path: &[u8], now: Option<&Attr>, named: bool) -> bool {
         match now {
             Some(a) => {
@@ -156,7 +162,10 @@ impl Own {
                 }
                 self.left.lock().unwrap().by_path.get(path) == Some(&a.version())
             }
-            None => self.gone.lock().unwrap().remove(path).is_some_and(|at| at.elapsed() < REMOVED_FOR),
+            // Gone as we left it: nothing new, however many events (of its
+            // making and removal) are still to be looked at. (The record
+            // lasts until something is seen there, or REMOVED_FOR.)
+            None => self.gone.lock().unwrap().get(path).is_some_and(|at| at.elapsed() < REMOVED_FOR),
         }
     }
 }
@@ -490,6 +499,11 @@ impl Watcher {
         }
         w.full = false;
         any
+    }
+
+    /// Send `changes` now, in a batch of their own.
+    pub fn tell(&self, changes: Vec<Change>) {
+        self.send(changes);
     }
 
     fn send(&self, changes: Vec<Change>) {

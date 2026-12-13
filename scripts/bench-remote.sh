@@ -33,8 +33,8 @@ head -c 50000000 /dev/urandom >"$W/upload.src"
 
 t0=$EPOCHREALTIME
 case $MODE in
-cache) "$BIN" mount --remote-command "$REMOTE_BIN" --cache-dir "$W/cache" "$HOST:$R" "$M" >"$W/log" 2>&1 & ;;
-nocache) "$BIN" mount --no-cache --remote-command "$REMOTE_BIN" "$HOST:$R" "$M" >"$W/log" 2>&1 & ;;
+cache) "$BIN" --remote-command "$REMOTE_BIN" --cache-dir "$W/cache" "$HOST:$R" "$M" >"$W/log" 2>&1 & ;;
+nocache) "$BIN" --no-cache --remote-command "$REMOTE_BIN" "$HOST:$R" "$M" >"$W/log" 2>&1 & ;;
 sshfs) sshfs "$HOST:$R" "$M" -o reconnect >"$W/log" 2>&1 ;;
 *) echo "MODE must be cache, nocache or sshfs"; exit 2 ;;
 esac

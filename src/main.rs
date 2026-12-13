@@ -38,18 +38,27 @@ mod watch;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+/// `moshfs [user@]host:[path] MOUNTPOINT` mounts (in the foreground;
+/// Ctrl-C unmounts). `moshfs server` is the other end, started over SSH.
 #[derive(Parser)]
-#[command(name = "moshfs", version, about)]
+#[command(
+    name = "moshfs",
+    version,
+    about,
+    override_usage = "moshfs [OPTIONS] <REMOTE> <MOUNTPOINT>\n       moshfs server [OPTIONS]",
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true
+)]
 struct Cli {
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
+    #[command(flatten)]
+    mount: Option<MountArgs>,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Mount a remote directory (runs in the foreground; Ctrl-C unmounts).
-    Mount(MountArgs),
-    /// Run the server side. Normally started by `moshfs mount` over SSH.
+    /// Run the server side. Normally started by the client over SSH.
     Server(ServerArgs),
 }
 
@@ -163,9 +172,11 @@ fn main() {
     let _ = rustls_openssl::default_provider().install_default();
 
     let cli = Cli::parse();
-    let result = match cli.cmd {
-        Cmd::Mount(args) => client::mount(args),
-        Cmd::Server(args) => server::run(args),
+    let result = match (cli.cmd, cli.mount) {
+        (Some(Cmd::Server(args)), _) => server::run(args),
+        (None, Some(args)) => client::mount(args),
+        // (clap requires the mount arguments without a subcommand)
+        (None, None) => unreachable!("no command"),
     };
     if let Err(e) = result {
         say!("moshfs: {e:#}");

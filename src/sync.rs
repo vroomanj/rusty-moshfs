@@ -1207,8 +1207,17 @@ impl Uploader {
         // with the server now, whatever it knows of it yet (a name linked
         // while the upload was on its way has a stand-in inode number, and
         // the server may not have the link yet).
+        // Its content attributes are the server's now: until marked clean,
+        // its size came from the content file; after, from the node, which
+        // still has the size from before the write.
         if let Some(object) = uploaded {
-            tx.update_by_object(object, this, |n| n.dirty = false);
+            tx.update_by_object(object, this, |n| {
+                n.dirty = false;
+                n.version = Some(attr.version());
+                n.attr.size = attr.size;
+                n.attr.blocks = attr.blocks;
+                n.attr.mtime = attr.mtime;
+            });
         }
         // (Anything but a directory can have several names: symlinks,
         // devices and FIFOs too.)

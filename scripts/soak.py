@@ -74,7 +74,7 @@ class Mount:
         if self.drop:
             env["MOSHFS_TEST_DROP_REPLY_EVERY"] = str(self.drop)
         self.client = subprocess.Popen(
-            [self.binary, "mount", "--local", "--server-idle-exit", "60", "--attr-timeout", str(ATTR_TIMEOUT),
+            [self.binary, "--local", "--server-idle-exit", "60", "--attr-timeout", str(ATTR_TIMEOUT),
              "--cache-dir", os.path.join(self.work, "cache"), "--server-log", server_log, self.export, self.mnt],
             stdout=log, stderr=subprocess.STDOUT, env=env)
         for _ in range(100):
