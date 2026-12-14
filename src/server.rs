@@ -455,6 +455,23 @@ fn touched_paths(request: &Request) -> Vec<Vec<u8>> {
     }
 }
 
+/// The paths whose changes during a request are its own doing, so the
+/// watcher waits for them until it's done and recorded: what it changes,
+/// their directories (times, size: recorded after it too), and a link's
+/// source (link count, ctime).
+fn busy_paths(request: &Request, touched: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut busy = touched.to_vec();
+    for p in touched {
+        busy.push(parent_of(p).to_vec());
+    }
+    if let Request::Link { from, .. } = request {
+        busy.push(from.clone());
+    }
+    busy.sort_unstable();
+    busy.dedup();
+    busy
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
@@ -609,8 +626,9 @@ impl State {
         .filter(|m| !m.is_dir() && m.nlink() > 1)
         .map(|m| m.ino());
         let other_names = losing.map(|ino| self.own.names_of(ino)).unwrap_or_default();
+        let busy = busy_paths(&request, &touched);
         self.own.begin(&other_names);
-        self.own.begin(&touched);
+        self.own.begin(&busy);
         MADE_WATCHED.set(false);
         let response = match self.dispatch(request) {
             Ok(response) => response,
@@ -670,7 +688,7 @@ impl State {
                 }
             }
         }
-        self.own.end(&touched);
+        self.own.end(&busy);
         if let Some(t) = trace {
             let outcome = match &response {
                 Response::Err(e) => format!("errno {e}"),
@@ -1373,4 +1391,27 @@ fn statvfs(path: &Path) -> io::Result<StatFs> {
         namelen: s.f_namemax as u32,
         frsize: s.f_frsize as u32,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn busy(request: Request) -> Vec<String> {
+        busy_paths(&request, &touched_paths(&request)).into_iter().map(|p| String::from_utf8(p).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_request_holds_what_it_changes_and_the_directories_it_changes_in() {
+        let v = |s: &str| s.as_bytes().to_vec();
+        // The new directory "o5" itself: a request inside it changes its
+        // times while it runs.
+        assert_eq!(busy(Request::CreateFile { path: v("o5/tmp"), mode: 0o644 }), ["o5", "o5/tmp"]);
+        assert_eq!(busy(Request::Mkdir { path: v("o5"), mode: 0o755 }), ["", "o5"]);
+        // A link changes its source too.
+        assert_eq!(busy(Request::Link { from: v("a/f"), to: v("b/g") }), ["a/f", "b", "b/g"]);
+        let rename = Request::Rename { from: v("a/x"), to: v("b/y"), flags: 0, to_guard: Guard::Any };
+        assert_eq!(busy(rename), ["a", "a/x", "b", "b/y"]);
+        assert!(busy(Request::Stat { path: v("a") }).is_empty());
+    }
 }

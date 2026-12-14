@@ -757,6 +757,32 @@ mod tests {
     }
 
     #[test]
+    fn our_request_inside_our_new_directory_doesnt_make_it_news() {
+        let own = Arc::new(Own::default());
+        let (root, w, mut rx) = setup("inside", own.clone());
+        let left = |p: &str| own.left(p.as_bytes(), crate::server::attr_of(&std::fs::symlink_metadata(root.join(p)).unwrap()).version());
+        let before = w.seen();
+        // Our mkdir, recorded; then at once our create inside it, which
+        // changes the new directory (size, times) while the watcher looks
+        // at its making: held (the server holds a request's directories
+        // busy too), not taken for someone else's.
+        own.begin(&[b"d".to_vec(), b"d/new".to_vec()]);
+        std::fs::create_dir(root.join("d/new")).unwrap();
+        left("d/new");
+        left("d");
+        own.end(&[b"d".to_vec(), b"d/new".to_vec()]);
+        own.begin(&[b"d/new".to_vec(), b"d/new/f".to_vec()]);
+        std::fs::write(root.join("d/new/f"), b"").unwrap();
+        std::thread::sleep(Duration::from_millis(50)); // the watcher decides meanwhile
+        left("d/new/f");
+        left("d/new");
+        own.end(&[b"d/new".to_vec(), b"d/new/f".to_vec()]);
+        let got = collect(&mut rx, before, Duration::from_millis(300));
+        assert!(got.iter().all(|c| matches!(c, Change::Attrs(d, _) if d == b"d")), "{got:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn our_removal_doesnt_excuse_someone_elses_later() {
         let own = Arc::new(Own::default());
         let (root, w, mut rx) = setup("again", own.clone());
