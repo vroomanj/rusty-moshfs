@@ -430,9 +430,7 @@ client; default one day).
 - An upload that fails partway on the server (say, the disk fills up) can
   leave that file half old, half new there; the client's version is kept in
   `recovered/`.
-- Hard links appear as separate inodes (nlink is still correct), as in sshfs.
 - No file locking (flock/fcntl locks apply on the client only).
-- Inode table grows without bound (FUSE `forget` is ignored).
 - A server restart ends the session; you must remount. The client notices
   when the server says it's exiting, or when something else now answers on
   its address: it then says so, programs get "not connected" errors, and
